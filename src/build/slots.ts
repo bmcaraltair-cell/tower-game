@@ -227,3 +227,10 @@ export function archSlots(spanFrom: NodeKey, spanTo: NodeKey, g: Grid, n: number
     };
   });
 }
+
+/** Prebuilt pad foundation under grid node (i, 0, j): its top is at the ground line. */
+export function foundationSlot(g: Grid, i: number, j: number): Slot {
+  const a = nodeKey(i, 0, j);
+  const def = ELEMENTS.foundation;
+  return { kind: 'foundation', key: `found:${a}`, a, pos: lift(nodePos(g, a), -def.size[1] / 2), yaw: 0, tilt: 0, length: def.size[0], requires: [] };
+}
