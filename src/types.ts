@@ -19,6 +19,8 @@ export interface Slot {
   tilt?: number;
   length: number;
   requires: string[];
+  /** voussoir wedge geometry: centre-line radius and the angle each piece subtends */
+  arc?: { r: number; dTheta: number };
 }
 
 export interface Placed {
