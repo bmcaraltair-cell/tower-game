@@ -11,6 +11,7 @@ import { Crane } from '../sim/crane';
 import { Crew } from '../sim/crew';
 import { DT, Physics } from '../sim/physics';
 import { qYawTilt, type Quat } from '../sim/quat';
+import { openSlot } from './chapters';
 import { Sync } from '../sim/sync';
 import type { Slot, Vec3 } from '../types';
 import { Hud } from '../ui/hud';
@@ -25,12 +26,26 @@ import type { Site } from './site';
 /** Most fixed steps run in one frame before the loop drops time (a slow device stays responsive instead of spiralling). */
 const STEPS_PER_FRAME = 6;
 const SNAP_TIME = 0.2;
+/** striking the centering: the wedges are eased over this long (simulated s), in slow motion, lowering it this far */
+const STRIKE_TIME = 1.5;
+const STRIKE_DROP = 0.02;
+const STRIKE_SLOWMO = 0.35;
+/**
+ * After the strike the ring has this long to show whether it holds, and may move no more than this (m). A sound ring
+ * settles 30–50 mm in this engine as its joints bed in; one missing its keystone slumps 370 mm or more.
+ */
+const STRIKE_WATCH = 5;
+export const STRIKE_LIMIT = 0.1;
 /** how many workers are on site */
 const CREW_SIZE = 6;
 /** physics ids for loose debris (released loads) start here, clear of structure element ids */
 const DEBRIS_ID0 = 100000;
 
-export interface Carry { kind: string; def: ElementDef; slots: Slot[]; slot: Slot | null; o: Orient; centre: Vec3; check: LandCheck | null; clash: boolean; ok: boolean }
+export interface Carry {
+  kind: string; def: ElementDef; slots: Slot[]; slot: Slot | null; o: Orient; centre: Vec3; check: LandCheck | null; clash: boolean; ok: boolean;
+  /** a slot the load is being flown to: it wins over a nearer neighbour (fine masonry grids put slots 0.6 m apart) */
+  aim?: string;
+}
 interface Snap { from: { p: Vec3; q: Quat }; t: number }
 
 export interface DebugApi {
@@ -44,7 +59,7 @@ export interface DebugApi {
   land(): boolean;
   release(): void;
   autobuild(steps?: number): Promise<void>;
-  runTest(): Promise<{ passed: boolean }>;
+  runTest(): Promise<{ passed: boolean; moved?: number }>;
   fps(): number;
   speed(n: number): void;
   eng(): EngState;
@@ -125,6 +140,7 @@ export class Game {
     const s = site.structure;
     this.structure = s;
     this.sync = new Sync(s, this.physics);
+    this.sync.onPiece = (id, def, length) => this.view.addElement(id, def, length);
     this.crane = new Crane(site.crane);
     this.craneView = new CraneView(this.view.scene, this.crane);
     this.hud = new Hud(ui, site.allowed, {
@@ -153,9 +169,18 @@ export class Game {
     crew.onEvent = (w, text, incident) => {
       if (incident || text.includes('lanyard')) this.hud?.toast(`${w.name} ${text}.`, 3500);
     };
+    // frame the whole job: the footprint and the target height, from the default 30 m stand-off
     const g = site.grid;
-    this.cam.focus([(g.nx * g.bay) / 2 - 2, 7, (g.nz * g.bay) / 2]);
-    this.cam.zoom(1.7);
+    const w = Math.max(g.nx, g.nz) * g.bay;
+    const h = site.chapterDef?.brief.targetHeight ?? g.levels * g.storey;
+    this.cam.focus([(g.nx * g.bay) / 2, Math.min(h / 2, 7), (g.nz * g.bay) / 2]);
+    this.cam.zoom(Math.max(9, 2.4 * Math.max(w, h)) / 30);
+  }
+
+  /** Open slots for a kind on this site, chapter extras (arch rings) included. */
+  slots(kind: string): Slot[] {
+    const s = this.structure!;
+    return slotsFor(kind, s.grid, s, this.site?.extraSlots ?? []);
   }
 
   /** Brings bodies, meshes, crane height and the open slots in line with the structure. */
@@ -167,10 +192,10 @@ export class Game {
       else if (!this.view.mesh(p.id)) this.view.addElement(p.id, ELEMENTS[p.kind], p.slot.length, p.slot.arc);
     }
     this.crane!.climbTo(s.height());
-    if (this.carry) this.carry.slots = slotsFor(this.carry.kind, s.grid, s);
+    if (this.carry) this.carry.slots = this.slots(this.carry.kind);
     this.craneView!.setGhosts(this.carry?.slots ?? [], this.carry?.def ?? null);
     this.engDirty = true;
-    for (const k of this.site!.allowed) this.hud!.palette.setAvailable(k, slotsFor(k, s.grid, s).length > 0 || this.carry?.kind === k);
+    for (const k of this.site!.allowed) this.hud!.palette.setAvailable(k, this.slots(k).length > 0 || this.carry?.kind === k);
   }
 
   // ---- engineering ------------------------------------------------------
@@ -233,7 +258,7 @@ export class Game {
     if (!s || !this.site?.allowed.includes(kind)) return;
     const def = ELEMENTS[kind];
     const o = defaultOrient(def);
-    this.carry = { kind, def, slots: slotsFor(kind, s.grid, s), slot: null, o, centre: payloadCentre(this.crane!.bobPos(), def, o), check: null, clash: false, ok: false };
+    this.carry = { kind, def, slots: this.slots(kind), slot: null, o, centre: payloadCentre(this.crane!.bobPos(), def, o), check: null, clash: false, ok: false };
     this.crane!.state.payload = { kind };
     this.craneView!.setGhosts(this.carry.slots, def);
     this.hud!.palette.setActive(kind);
@@ -241,8 +266,14 @@ export class Game {
     if (this.carry.slots.length === 0) this.hud!.toast('Nothing can take this piece yet: it needs something to bear on.');
   }
 
-  private standing(): Body[] {
-    return this.structure!.intact().map((p) => ({ def: ELEMENTS[p.kind], pos: p.slot.pos, o: { yaw: p.slot.yaw, tilt: p.slot.tilt ?? 0, length: p.slot.length } }));
+  /** Standing elements as boxes, less those a slot is designed to bear on: its required neighbours and an arch's own centering. */
+  private standing(slot?: Slot | null): Body[] {
+    const skip = new Set(slot?.requires ?? []);
+    if (slot?.arc && slot.b) skip.add(`centering:${slot.a}>${slot.b}`);
+    return this.structure!
+      .intact()
+      .filter((p) => !skip.has(p.slot.key))
+      .map((p) => ({ def: ELEMENTS[p.kind], pos: p.slot.pos, o: { yaw: p.slot.yaw, tilt: p.slot.tilt ?? 0, length: p.slot.length } }));
   }
 
   /** Recomputes where the slung piece hangs, the slot it is nearest, and whether it can land. */
@@ -251,11 +282,11 @@ export class Game {
     if (!c || !this.crane) return;
     const bob = this.crane.bobPos();
     const first = payloadCentre(bob, c.def, defaultOrient(c.def));
-    c.slot = nearestSlot(c.slots, first);
+    c.slot = (c.aim && c.slots.find((x) => x.key === c.aim)) || nearestSlot(c.slots, first);
     c.o = c.slot ? { yaw: c.slot.yaw, tilt: c.slot.tilt ?? 0, length: c.slot.length } : defaultOrient(c.def);
     c.centre = payloadCentre(bob, c.def, c.o);
     c.check = c.slot ? landCheck(c.centre, c.slot, this.crane.bobSpeed()) : null;
-    c.clash = clashes(c.def, c.centre, c.o, this.standing());
+    c.clash = clashes(c.def, c.centre, c.o, this.standing(c.slot));
     c.ok = !!c.check?.ok && !c.clash;
   }
 
@@ -303,6 +334,7 @@ export class Game {
     const crane = this.crane!;
     const slot = c?.slots.find((x) => x.key === slotKey);
     if (!c || !slot) throw new Error(`no open slot ${slotKey} for the load on the hook`);
+    c.aim = slotKey;
     const top = crane.hookPos()[1];
     const o = { yaw: slot.yaw, tilt: slot.tilt ?? 0, length: slot.length };
     const hang = hangOffset(c.def, o);
@@ -330,16 +362,68 @@ export class Game {
     for (let n = 0; n < steps; n++) {
       const s = this.structure!;
       let best: { kind: string; slot: Slot; r: number } | null = null;
-      for (const kind of this.site!.allowed)
-        for (const slot of slotsFor(kind, s.grid, s)) {
-          const r = rank(kind, slot);
-          if (!best || r < best.r) best = { kind, slot, r };
+      const solution = this.site!.chapterDef?.solution;
+      if (solution) {
+        // a chapter has a known-good erection sequence: take its next piece that can go up now
+        for (const key of solution) {
+          if (s.has(key)) continue;
+          const o = openSlot(this.site!, key);
+          if (o) best = { ...o, r: 0 };
+          break;
         }
+      } else
+        for (const kind of this.site!.allowed)
+          for (const slot of this.slots(kind)) {
+            const r = rank(kind, slot);
+            if (!best || r < best.r) best = { kind, slot, r };
+          }
       if (!best) return;
       this.pick(best.kind);
       await this.driveTo(best.slot.key);
       if (!this.land()) this.release();
     }
+  }
+
+  /** Runs the chapter's commissioning test (wind and seismic arrive with the frame chapters). */
+  async runTest(): Promise<{ passed: boolean; moved?: number }> {
+    if (this.site?.chapterDef?.test === 'strike-centering') return this.strikeCentering();
+    return { passed: this.state().failed === 0 };
+  }
+
+  /** Strikes the centering: its folding wedges are eased in slow motion, the falsework drops away, and the ring must hold. */
+  async strikeCentering(): Promise<{ passed: boolean; moved: number }> {
+    const s = this.structure!;
+    const c = s.intact().find((p) => p.kind === 'centering');
+    const ring = s.intact().filter((p) => ELEMENTS[p.kind].role === 'voussoir');
+    if (!c) return { passed: true, moved: 0 };
+    const at = new Map(ring.map((p) => [p.id, this.physics.pose(p.id)?.p ?? p.slot.pos]));
+    const q = qYawTilt(c.slot.yaw, 0);
+    const t0 = this.clock.elapsed;
+    const ease = () => {
+      const f = Math.min(1, (this.clock.elapsed - t0) / STRIKE_TIME);
+      this.physics.setKinematicPose(c.id, [c.slot.pos[0], c.slot.pos[1] - STRIKE_DROP * f, c.slot.pos[2]], q);
+    };
+    this.fixed.push(ease);
+    this.clock.scale = STRIKE_SLOWMO;
+    this.hud?.toast('Striking the centering: easing the wedges…', 2500);
+    try {
+      await this.until(() => this.clock.elapsed - t0 >= STRIKE_TIME, STRIKE_TIME + 5);
+    } finally {
+      this.fixed.splice(this.fixed.indexOf(ease), 1);
+      this.clock.scale = this.timeScale;
+    }
+    s.remove(c.id);
+    const t1 = this.clock.elapsed;
+    await this.until(() => this.clock.elapsed - t1 >= STRIKE_WATCH, STRIKE_WATCH + 5);
+    let moved = 0;
+    for (const p of ring) {
+      const a = at.get(p.id)!;
+      const b = this.physics.pose(p.id)?.p;
+      moved = Math.max(moved, b ? Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) : Infinity);
+    }
+    const passed = moved < STRIKE_LIMIT && ring.length > 0;
+    this.hud?.toast(passed ? `The arch stands on its own thrust: the ring moved ${(moved * 1000).toFixed(0)} mm.` : `The ring moved ${moved === Infinity ? 'off its piers' : `${(moved * 1000).toFixed(0)} mm`}: a sound arch beds in by less than ${(STRIKE_LIMIT * 1000).toFixed(0)} mm.`, 5000);
+    return { passed, moved };
   }
 
   setSpeed(n: number): void {
@@ -496,7 +580,7 @@ export function installDebug(game: Game): void {
     land: () => game.land(),
     release: () => game.release(),
     autobuild: (n) => game.autobuild(n),
-    runTest: async () => ({ passed: game.state().failed === 0 }),
+    runTest: () => game.runTest(),
     eng: () => game.check(),
     fps: () => game.fps,
     speed: (n) => game.setSpeed(n),

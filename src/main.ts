@@ -1,6 +1,7 @@
 import './ui/styles.css';
 import { Game, installDebug } from './game/game';
 import { sandboxSite } from './game/site';
+import { CHAPTERS, siteFor } from './game/chapters';
 
 async function boot() {
   window.__tg = { ready: false };
@@ -8,7 +9,10 @@ async function boot() {
   const ui = document.getElementById('ui') as HTMLElement;
   const game = new Game(canvas);
   await game.init();
-  game.loadSite(sandboxSite(), ui);
+  // ?chapter=c2 opens a chapter directly (the chapter screens arrive later); otherwise the sandbox
+  const id = new URLSearchParams(location.search).get('chapter');
+  const ch = CHAPTERS.find((c) => c.id === id);
+  game.loadSite(ch ? siteFor(ch) : sandboxSite(), ui);
   game.start();
   installDebug(game);
 }

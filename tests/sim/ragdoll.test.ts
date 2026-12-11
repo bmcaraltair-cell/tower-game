@@ -5,6 +5,7 @@ import { Crew } from '../../src/sim/crew';
 import { Structure } from '../../src/build/structure';
 import { foundationSlot, slotsFor, type Grid } from '../../src/build/slots';
 import { Sync } from '../../src/sim/sync';
+import { ELEMENTS } from '../../src/build/catalog';
 
 const dt = 1 / 60;
 beforeAll(async () => {
@@ -140,6 +141,45 @@ describe('crew', () => {
     expect(w.pos[1]).toBeGreaterThan(2.9);
     expect(w.pos[1]).toBeLessThan(3.5);
     expect(crew.incidents).toBe(0);
+  });
+
+  it('workers walking the yard stay on the ground, not sunk into it', async () => {
+    const ph = await Physics.create();
+    const s = new Structure({ nx: 2, nz: 2, bay: 3, storey: 3, levels: 2, origin: [0, 0, 0], mode: 'frame' });
+    const crew = new Crew(ph, s, 3, 9);
+    let worst = 0;
+    for (let i = 0; i < 180; i++) {
+      ph.step();
+      crew.update(dt);
+      for (const w of crew.workers) worst = Math.max(worst, Math.abs(w.pos[1]));
+    }
+    expect(worst).toBeLessThan(0.03);
+  });
+
+  it('a stone resting against a worker leaves them standing; one dropped on them knocks them down', async () => {
+    const ph = await Physics.create();
+    const s = new Structure({ nx: 2, nz: 0, bay: 0.6, storey: 0.6, levels: 4, origin: [0, 0, 0], mode: 'masonry' });
+    const crew = new Crew(ph, s, 1, 5);
+    const w = crew.workers[0];
+    crew.placeOn(0, [0, 0, 0]);
+    // a 550 kg block shoved hard against the worker's side
+    ph.addElement(900, ELEMENTS['stone-block'], { p: [0.52, 0.3, 0], yaw: 0, tilt: 0, length: 0.6 }, 'dynamic');
+    ph.body(900)!.setLinvel({ x: -0.3, y: 0, z: 0 }, true);
+    for (let i = 0; i < 40; i++) {
+      ph.step();
+      crew.update(dt);
+      crew.workers[0].timer = 5; // keep them standing still
+    }
+    expect(w.state).not.toBe('ragdoll');
+    expect(Math.abs(w.pos[1])).toBeLessThan(0.03); // standing on the ground, not sunk into it
+    ph.addElement(901, ELEMENTS['stone-block'], { p: [w.pos[0], 4.5, w.pos[2]], yaw: 0, tilt: 0, length: 0.6 }, 'dynamic');
+    let down = false;
+    for (let i = 0; i < 90 && !down; i++) {
+      ph.step();
+      crew.update(dt);
+      down = w.state === 'ragdoll';
+    }
+    expect(down).toBe(true);
   });
 
   it('strong ground shaking knocks standing workers down', async () => {

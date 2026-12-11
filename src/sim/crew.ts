@@ -34,10 +34,14 @@ export interface HookInfo { bob: Vec3; loaded: boolean; speed: number; top?: num
 const NAMES = ['Mara', 'Kofi', 'Ines', 'Tomas', 'Priya', 'Wen', 'Joss', 'Ade'];
 const HALF = 0.6;
 const RADIUS = 0.25;
-const CENTRE = HALF + RADIUS;
+/** the character controller keeps this gap to the floor; a capsule started inside it sinks through the ground */
+const SKIN = 0.02;
+const CENTRE = HALF + RADIUS + SKIN;
 const WALK = 1.3;
 const CLIMB = 0.8;
 export const KNOCK_FORCE = 3000;
+/** only a body moving faster than this (m/s) can strike a worker */
+const DEBRIS_SPEED = 1;
 export const KNOCK_ACCEL = 3;
 const GETUP = 0.8;
 const DANGLE_RESCUE = 5;
@@ -82,7 +86,7 @@ export class Crew {
     this.ph = ph;
     this.s = s;
     this.rng = mulberry32(seed);
-    this.cc = ph.world.createCharacterController(0.02);
+    this.cc = ph.world.createCharacterController(SKIN);
     this.cc.setUp({ x: 0, y: 1, z: 0 });
     this.cc.enableSnapToGround(0.3);
     this.cc.enableAutostep(0.3, 0.2, false);
@@ -137,8 +141,19 @@ export class Crew {
   // ---- behaviour ----------------------------------------------------------
 
   update(dt: number): void {
+    // struck: a hard contact from something actually moving (resting against a block, or a block settling, is not a blow)
     const hit = new Set<number>();
-    for (const c of this.ph.contactForces) if (c.f > KNOCK_FORCE) hit.add(c.c1).add(c.c2);
+    for (const c of this.ph.contactForces) {
+      if (c.f <= KNOCK_FORCE) continue;
+      for (const [mine, other] of [[c.c1, c.c2], [c.c2, c.c1]]) {
+        const body = this.ph.world.getCollider(other)?.parent();
+        if (!body || !body.isDynamic()) continue;
+        // the event comes after the step resolved the blow: judge it by the speed the body lost, as well as what it keeps
+        const v = body.linvel();
+        const lost = (c.f * dt) / Math.max(body.mass(), 1);
+        if (Math.hypot(v.x, v.y, v.z) > DEBRIS_SPEED || lost > DEBRIS_SPEED) hit.add(mine);
+      }
+    }
     for (const w of this.workers) {
       w.rideCooldown = Math.max(0, w.rideCooldown - dt);
       const st = this.standing.get(w.id);
@@ -228,12 +243,17 @@ export class Crew {
       w.target = [f.slot.pos[0] + (this.rng() * 2 - 1) * r, w.pos[1], f.slot.pos[2] + (this.rng() * 2 - 1) * r];
     }
     w.state = 'walk';
+    // give up on a target something stands in the way of
+    w.timer = Math.hypot(w.target[0] - w.pos[0], w.target[2] - w.pos[2]) / WALK + 3;
   }
 
   private walk(w: Worker, st: Standing, dt: number): void {
     const t = w.target;
-    if (!t) {
+    w.timer -= dt;
+    if (!t || (w.timer <= 0 && !this.celebrating.has(w.id))) {
       w.state = 'idle';
+      w.target = null;
+      w.timer = 1 + this.rng() * 2;
       return;
     }
     const dx = t[0] - w.pos[0];

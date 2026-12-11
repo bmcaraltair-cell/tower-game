@@ -1,7 +1,8 @@
-import { ELEMENTS } from '../build/catalog';
-import { nodeKey, parseNode } from '../build/slots';
+import { ELEMENTS, MATERIALS } from '../build/catalog';
+import { nodeKey, nodePos, parseNode } from '../build/slots';
 import type { Structure } from '../build/structure';
 import { checkMember, type CheckResult, type Governing } from '../eng/checks';
+import { checkLintel } from '../eng/masonry';
 import { slabLoads, type SlabState } from '../eng/concrete';
 import { FrameModel, type FLoad, type FNode, type MemberResult } from '../eng/frame';
 import type { Placed } from '../types';
@@ -62,7 +63,105 @@ export function evaluate(s: Structure, loads: FLoad[], opts: EvalOptions = {}): 
       }
   }
   for (const [id, r] of slabChecks(s, opts.day ?? 0)) util.set(id, r);
+  for (const [id, r] of lintelChecks(s)) util.set(id, r);
   return { util, results, mechanism };
+}
+
+/**
+ * Stone lintels: each span between supports (blocks or lintels below, or an arch crown it rests on) is checked as
+ * simply supported under self-weight plus the columns of masonry standing on it, which carry everything above them.
+ */
+export function lintelChecks(s: Structure): Map<number, CheckResult> {
+  const out = new Map<number, CheckResult>();
+  const g = s.grid;
+  if (g.mode !== 'masonry') return out;
+  const stone = MATERIALS.stone;
+  const intact = (p: Placed | undefined) => p && p.state === 'intact' && (ELEMENTS[p.kind].role === 'block' || ELEMENTS[p.kind].role === 'lintel');
+  const cache = new Map<number, { check: CheckResult; reactions: Map<string, number> }>();
+  const crowns = s.intact().filter((p) => p.kind === 'keystone');
+
+  /** load (kN) delivered down into a node by whatever stands in it */
+  const columnLoad = (node: string): number => {
+    const p = s.occupant(node);
+    if (!intact(p)) return 0;
+    const def = ELEMENTS[p!.kind];
+    if (def.role === 'block') {
+      const [i, k, j] = parseNode(node);
+      return def.size[0] * def.size[1] * def.size[2] * stone.density + columnLoad(nodeKey(i, k + 1, j));
+    }
+    return analyse(p!).reactions.get(node) ?? 0;
+  };
+
+  const analyse = (p: Placed): { check: CheckResult; reactions: Map<string, number> } => {
+    const hit = cache.get(p.id);
+    if (hit) return hit;
+    const res = analyseLintel(p);
+    cache.set(p.id, res);
+    return res;
+  };
+
+  const analyseLintel = (p: Placed): { check: CheckResult; reactions: Map<string, number> } => {
+    const def = ELEMENTS[p.kind];
+    const [ia, k, ja] = parseNode(p.slot.a);
+    const [ib, , jb] = parseNode(p.slot.b!);
+    const n = Math.max(Math.abs(ib - ia), Math.abs(jb - ja));
+    const di = Math.sign(ib - ia);
+    const dj = Math.sign(jb - ja);
+    const nodes = Array.from({ length: n + 1 }, (_, t) => nodeKey(ia + di * t, k, ja + dj * t));
+    const supports: { x: number; node?: string }[] = [];
+    nodes.forEach((nd, t) => {
+      if (intact(s.occupant(nodeKey(ia + di * t, k - 1, ja + dj * t)))) supports.push({ x: t * g.bay, node: nd });
+    });
+    // an arch whose crown the lintel rests on props it there
+    const start = nodePos(g, p.slot.a);
+    const bottom = p.slot.pos[1] - def.size[1] / 2;
+    for (const c of crowns) {
+      const top = c.slot.pos[1] + ELEMENTS.keystone.size[1] / 2;
+      const x = (c.slot.pos[0] - start[0]) * di + (c.slot.pos[2] - start[2]) * dj;
+      const off = Math.abs((c.slot.pos[0] - start[0]) * dj - (c.slot.pos[2] - start[2]) * di);
+      if (Math.abs(top - bottom) < 0.05 && x > 0 && x < n * g.bay && off < g.bay / 2) supports.push({ x });
+    }
+    supports.sort((u, v) => u.x - v.x);
+    const loads = nodes.map((nd, t) => {
+      const [i, , j] = parseNode(nd);
+      return { x: t * g.bay, P: columnLoad(nodeKey(i, k + 1, j)) };
+    });
+    const section = { b: def.size[2], h: def.size[1] };
+    const w = section.b * section.h * stone.density;
+    const R = new Map<number, number>();
+    const add = (si: number, v: number) => R.set(si, (R.get(si) ?? 0) + v);
+    let check: CheckResult = { util: 0, governing: 'span', text: 'Bearing on its supports' };
+    if (!supports.length) return { check, reactions: new Map() };
+    const first = supports[0].x;
+    const last = supports[supports.length - 1].x;
+    // bearing and overhang beyond the outer supports
+    add(0, w * (first + 0.5 * (p.slot.length - n * g.bay)));
+    add(supports.length - 1, w * (n * g.bay - last + 0.5 * (p.slot.length - n * g.bay)));
+    for (const l of loads) {
+      if (l.x <= first) add(0, l.P);
+      else if (l.x >= last) add(supports.length - 1, l.P);
+    }
+    for (let i = 0; i + 1 < supports.length; i++) {
+      const sa = supports[i].x;
+      const sb = supports[i + 1].x;
+      const span = sb - sa;
+      if (span < 1e-9) continue;
+      const inside = loads.filter((l) => l.x > sa && l.x < sb).map((l) => ({ x: l.x - sa, P: l.P }));
+      add(i, (w * span) / 2 + inside.reduce((t, l) => t + (l.P * (span - l.x)) / span, 0));
+      add(i + 1, (w * span) / 2 + inside.reduce((t, l) => t + (l.P * l.x) / span, 0));
+      const c = checkLintel(span, section, inside);
+      if (c.util > check.util) check = c;
+    }
+    const reactions = new Map<string, number>();
+    supports.forEach((sp, i) => sp.node && reactions.set(sp.node, R.get(i) ?? 0));
+    return { check, reactions };
+  };
+
+  for (const p of s.intact()) {
+    if (ELEMENTS[p.kind].role !== 'lintel' || !p.slot.b) continue;
+    out.set(p.id, analyse(p).check);
+  }
+  return out;
 }
 
 function slabChecks(s: Structure, day: number): Map<number, CheckResult> {
@@ -87,7 +186,7 @@ function slabChecks(s: Structure, day: number): Map<number, CheckResult> {
   return out;
 }
 
-const ROLE_WORD: Record<string, [string, string]> = { column: ['Column', 'C'], beam: ['Beam', 'B'], brace: ['Brace', 'X'], slab: ['Slab', 'S'] };
+const ROLE_WORD: Record<string, [string, string]> = { column: ['Column', 'C'], beam: ['Beam', 'B'], brace: ['Brace', 'X'], slab: ['Slab', 'S'], lintel: ['Lintel', 'L'] };
 const PHRASE: Record<Governing, string> = {
   axial: 'in tension',
   buckling: 'by buckling',
@@ -122,6 +221,7 @@ export function memberLabel(s: Structure, p: Placed): string {
 export function failureText(s: Structure, p: Placed, check: CheckResult): string {
   const [word] = roleOf(p);
   if (check.governing === 'stability') return `${word} ${memberLabel(s, p)} failed ${PHRASE.stability}`;
+  if (ELEMENTS[p.kind].role === 'lintel') return `${word} ${memberLabel(s, p)} cracked at the soffit: ${check.text}`;
   return `${word} ${memberLabel(s, p)} failed ${PHRASE[check.governing]}: ${check.text}`;
 }
 

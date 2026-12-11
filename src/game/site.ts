@@ -1,6 +1,8 @@
 import { foundationSlot, type Grid } from '../build/slots';
 import { Structure } from '../build/structure';
 import type { CraneSpec } from '../sim/crane';
+import type { Slot } from '../types';
+import type { ChapterDef } from './chapters';
 
 /** One construction site: the grid, what may be built on it, and where the tower crane stands. */
 export interface Site {
@@ -11,6 +13,10 @@ export interface Site {
   /** element kinds offered in the palette, in palette order */
   allowed: string[];
   crane: CraneSpec;
+  /** slots beyond the grid's own (arch rings): offered when their requirements are met */
+  extraSlots: Slot[];
+  /** the chapter this site was opened for (absent in the sandbox) */
+  chapterDef?: ChapterDef;
 }
 
 /** Foundations are cast before the game starts: they are placed at t = -1 and are not the player's pieces. */
@@ -32,5 +38,6 @@ export function sandboxSite(): Site {
     structure,
     allowed: ['steel-column', 'steel-beam', 'steel-beam-mc', 'steel-brace', 'steel-deck'],
     crane: { base: [-7, 0, 6], jib: 40, minRadius: 3, mastHeight: 24 },
+    extraSlots: [],
   };
 }

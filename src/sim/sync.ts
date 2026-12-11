@@ -1,12 +1,21 @@
 import { ELEMENTS } from '../build/catalog';
 import { nodeKey, nodePos, parseNode, slotDir } from '../build/slots';
 import type { Structure } from '../build/structure';
+import type { ElementDef } from '../build/catalog';
 import type { NodeKey, Placed, Vec3 } from '../types';
 import { isMasonry, type BodyType, type Physics } from './physics';
 import { qFromUnitVectors, qMul, qYawTilt } from './quat';
 
 /** Lateral kick given to a member at the moment it fails, as a velocity change (m/s) at its far end. */
 export const FAIL_KICK = 1.5;
+/** physics ids for the halves of cracked lintels: 2 per lintel, clear of element and debris ids */
+export const PIECE_ID0 = 200000;
+/** a sliver lost at the break, so the halves do not start interpenetrating */
+export const CRACK_LOSS = 0.05;
+/** angular speed (rad/s) the halves start folding at */
+const CRACK_SPIN = 1.2;
+/** cracked pieces (membership bit 3) pass through each other: the halves of one break must not wedge as a flat arch */
+const PIECE_GROUP = (0x0008 << 16) | (0xffff & ~0x0008);
 
 /** Grid nodes an element hangs off, for drawing it on the deflected shape. */
 export function nodesOf(p: Placed): NodeKey[] {
@@ -24,6 +33,9 @@ export class Sync {
   private s: Structure;
   private ph: Physics;
   private known = new Set<number>();
+  /** loose pieces made by cracking (physics id → what they are), for the renderer */
+  readonly pieces = new Map<number, { def: ElementDef; length: number }>();
+  onPiece: ((id: number, def: ElementDef, length: number) => void) | null = null;
 
   constructor(s: Structure, ph: Physics) {
     this.s = s;
@@ -101,9 +113,13 @@ export class Sync {
     this.s.markDynamic(loose);
     const went = [...before].filter((id) => this.s.byId(id)?.state === 'dynamic');
     const failed = new Set(ids);
+    const cracked: number[] = [];
     for (const id of went) {
       const p = this.s.byId(id)!;
-      if (failed.has(id)) {
+      if (failed.has(id) && ELEMENTS[p.kind].role === 'lintel') {
+        this.crack(p);
+        cracked.push(id);
+      } else if (failed.has(id)) {
         // the failed member gives way sideways: a kick at its far end, direction fixed by its id (replays stay exact)
         const body = this.ph.body(id);
         const m = body ? body.mass() : 0;
@@ -113,6 +129,35 @@ export class Sync {
         this.ph.makeDynamic(id, [Math.cos(ang) * m * FAIL_KICK, 0, Math.sin(ang) * m * FAIL_KICK], end, this.shortenFor(p));
       } else this.ph.makeDynamic(id, undefined, undefined, this.shortenFor(p));
     }
+    for (const id of cracked) this.s.remove(id);
     return went;
+  }
+
+  /** A stone lintel cracks at mid-span: it is replaced by two loose halves that fold down about their bearings. */
+  private crack(p: Placed): void {
+    const def = ELEMENTS[p.kind];
+    const half = p.slot.length / 2;
+    const dir = slotDir(p.slot);
+    const base = this.ph.pose(p.id);
+    this.ph.remove(p.id);
+    this.known.delete(p.id);
+    [-1, 1].forEach((side, n) => {
+      const id = PIECE_ID0 + p.id * 2 + n;
+      const c = base?.p ?? p.slot.pos;
+      const len = half - CRACK_LOSS;
+      const off = (half + CRACK_LOSS) / 2; // the outer end stays where it bore
+      const at: Vec3 = [c[0] + dir[0] * side * off, c[1] + dir[1] * side * off, c[2] + dir[2] * side * off];
+      this.ph.addElement(id, def, { p: at, yaw: p.slot.yaw, tilt: p.slot.tilt ?? 0, length: len }, 'dynamic');
+      // it breaks suddenly: each half starts folding about its bearing, inner end dropping
+      const body = this.ph.body(id);
+      body?.collider(0).setCollisionGroups(PIECE_GROUP);
+      if (body) {
+        const axis: Vec3 = [-dir[2] * side, 0, dir[0] * side]; // horizontal, perpendicular to the lintel
+        body.setAngvel({ x: axis[0] * CRACK_SPIN, y: 0, z: axis[2] * CRACK_SPIN }, true);
+        body.setLinvel({ x: 0, y: -CRACK_SPIN * off * 0.5, z: 0 }, true);
+      }
+      this.pieces.set(id, { def, length: len });
+      this.onPiece?.(id, def, len);
+    });
   }
 }

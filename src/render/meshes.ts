@@ -68,7 +68,7 @@ function centering(span: number, rise: number, width: number): THREE.BufferGeome
   shape.absarc(0, -rise / 2, R - 0.31 - 0.2, 0, Math.PI, false);
   shape.lineTo(-R, -rise / 2);
   const ribs = [-width / 2 + 0.05, width / 2 - 0.15].map((z) => new THREE.ExtrudeGeometry(shape, { depth: 0.1, bevelEnabled: false }).translate(0, 0, z).toNonIndexed());
-  const sill = box(span, 0.12, width, 0, -rise / 2 + 0.06).toNonIndexed();
+  const sill = box(2 * (R - 0.31), 0.12, width, 0, -rise / 2 + 0.06).toNonIndexed();
   return mergeGeometries([...ribs, sill])!;
 }
 
@@ -80,7 +80,7 @@ export function elementGeometry(def: ElementDef, length: number, arc?: { r: numb
   const sec = def.section ? SECTIONS[def.section] : undefined;
   const masonry = def.role === 'block' || def.role === 'lintel' || def.role === 'voussoir';
   if (def.role === 'voussoir' && arc) g = voussoir(arc.r, arc.dTheta, depth, width);
-  else if (def.kind === 'centering') g = centering(def.size[0], depth, width);
+  else if (def.kind === 'centering') g = centering(length, length / 2, width);
   else if (def.role === 'protection') g = guardrail(length, depth);
   else if (def.kind === 'prop') g = mergeGeometries([tubeX(0.03, length), box(0.02, 0.18, 0.18, length / 2 - 0.01), box(0.02, 0.18, 0.18, -length / 2 + 0.01)].map((x) => x.toNonIndexed()))!;
   else if (def.section === 'chs-89') g = tubeX(depth / 2, length);

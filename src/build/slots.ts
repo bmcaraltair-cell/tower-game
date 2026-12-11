@@ -189,10 +189,55 @@ function candidates(kind: string, g: Grid, s: StructureView): Slot[] {
   return out;
 }
 
+/** Course boxes (one per node a block or lintel would fill) for a masonry candidate. */
+function nodeBoxes(x: Slot): NodeKey[] {
+  const role = ELEMENTS[x.kind]?.role;
+  if (role === 'block') return [x.a];
+  if (role !== 'lintel' || !x.b) return [];
+  const [ia, k, ja] = parseNode(x.a);
+  const [ib, , jb] = parseNode(x.b);
+  const n = Math.max(Math.abs(ib - ia), Math.abs(jb - ja));
+  return Array.from({ length: n + 1 }, (_, t) => nodeKey(ia + Math.sign(ib - ia) * t, k, ja + Math.sign(jb - ja) * t));
+}
+
+/** Does the course box at a node cut into an arch ring (the voussoir annulus above its springing line)? */
+function cutsRing(g: Grid, node: NodeKey, ring: Slot): boolean {
+  if (!ring.arc || !ring.b) return false;
+  const half = ELEMENTS.voussoir.size[1] / 2;
+  const pa = nodePos(g, ring.a);
+  const pb = nodePos(g, ring.b);
+  const c: Vec3 = [(pa[0] + pb[0]) / 2, pa[1], (pa[2] + pb[2]) / 2];
+  const along: Vec3 = [(pb[0] - pa[0]) / (2 * ring.arc.r), 0, (pb[2] - pa[2]) / (2 * ring.arc.r)];
+  const p = nodePos(g, node);
+  const across = Math.abs((p[0] - c[0]) * -along[2] + (p[2] - c[2]) * along[0]);
+  if (across >= g.bay / 2 + ELEMENTS.voussoir.size[2] / 2 - 1e-6) return false;
+  const u = (p[0] - c[0]) * along[0] + (p[2] - c[2]) * along[2];
+  const u0 = Math.abs(u) - g.bay / 2;
+  const u1 = Math.abs(u) + g.bay / 2;
+  const v0 = p[1] - c[1];
+  const v1 = v0 + g.storey;
+  const eps = 1e-6;
+  if (v1 <= eps) return false; // wholly below the springing line
+  const near = Math.hypot(Math.max(0, u0), Math.max(0, v0));
+  const far = Math.hypot(Math.max(Math.abs(u0), Math.abs(u1)), v1); // farthest point of the box in the upper half-plane
+  return near < ring.arc.r + half - eps && far > ring.arc.r - half + eps;
+}
+
 /** Currently valid slots for a kind: generated grid slots plus any chapter extras, with requirements met. */
 export function slotsFor(kind: string, g: Grid, s: StructureView, extra: Slot[] = []): Slot[] {
-  const all = [...candidates(kind, g, s), ...extra.filter((x) => x.kind === kind)];
+  const rings = extra.filter((x) => x.arc);
+  let all = [...candidates(kind, g, s), ...extra.filter((x) => x.kind === kind)];
+  if (rings.length) all = all.filter((x) => !nodeBoxes(x).some((n) => rings.some((r) => cutsRing(g, n, r))));
   return all.filter((x) => !s.has(x.key) && x.requires.every((r) => s.has(r)));
+}
+
+/**
+ * Timber centering for an arch between two springing nodes: a half-disc of falsework under the intrados.
+ * Its slot length is the span (centre-line to centre-line); the arch rises half of that.
+ */
+export function centeringSlot(spanFrom: NodeKey, spanTo: NodeKey, g: Grid): Slot {
+  const o = orient(nodePos(g, spanFrom), nodePos(g, spanTo));
+  return { kind: 'centering', key: `centering:${spanFrom}>${spanTo}`, a: spanFrom, b: spanTo, pos: lift(o.mid, o.length / 4), yaw: o.yaw, tilt: 0, length: o.length, requires: [] };
 }
 
 /**

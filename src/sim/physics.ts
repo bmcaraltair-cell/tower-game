@@ -83,6 +83,7 @@ export class Physics {
     const L = pose.length;
     let col: RAPIER.ColliderDesc | null = null;
     if (pose.arc && def.role === 'voussoir') col = RAPIER.ColliderDesc.convexHull(wedge(pose.arc.r, pose.arc.dTheta, depth, width));
+    if (def.kind === 'centering') col = RAPIER.ColliderDesc.convexHull(halfDisc(L / 2 - CENTERING_GAP, L / 4, width));
     col ??= RAPIER.ColliderDesc.cuboid(L / 2, depth / 2, width / 2);
     // frame members are I/H or hollow sections: mass from the section area, not the bounding box
     const sec = def.section ? SECTIONS[def.section] : undefined;
@@ -201,6 +202,19 @@ export class Physics {
 }
 
 export const isMasonry = (def: ElementDef) => def.role === 'block' || def.role === 'lintel' || def.role === 'voussoir';
+
+/** the centering stands this far inside the intrados, so a ring laid on it settles a centimetre when struck */
+export const CENTERING_GAP = 0.31;
+
+/** Centering hull: a half-disc of the given radius whose diameter is the base, `lift` below the local origin. */
+function halfDisc(r: number, lift: number, width: number): Float32Array {
+  const pts: number[] = [];
+  for (let i = 0; i <= 16; i++) {
+    const a = (Math.PI * i) / 16;
+    for (const z of [-width / 2, width / 2]) pts.push(r * Math.cos(a), r * Math.sin(a) - lift, z);
+  }
+  return new Float32Array(pts);
+}
 
 /** Voussoir hull in its local frame: +X radial (outward), +Y tangential, +Z across the arch ring. */
 function wedge(R: number, dTheta: number, depth: number, width: number): Float32Array {

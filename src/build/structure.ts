@@ -108,6 +108,12 @@ export class Structure implements StructureView {
     return id === undefined ? undefined : this.els.get(id)?.kind;
   }
 
+  /** The element filling a node (masonry blocks and lintels), or in a slot key. */
+  occupant(key: string): Placed | undefined {
+    const id = key.includes(':') ? this.bySlot.get(key) : this.nodeOcc.get(key);
+    return id === undefined ? undefined : this.els.get(id);
+  }
+
   supportedNode(key: NodeKey): boolean {
     const [i, k, j] = parseNode(key);
     if (this.grid.mode === 'masonry') {
