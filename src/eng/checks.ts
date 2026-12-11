@@ -1,7 +1,7 @@
 import { MATERIALS, SECTIONS, type ElementDef } from '../build/catalog';
 import type { MemberResult } from './frame';
 
-export type Governing = 'axial' | 'buckling' | 'bending' | 'shear' | 'combined' | 'connection' | 'span' | 'early-age' | 'stable';
+export type Governing = 'axial' | 'buckling' | 'bending' | 'shear' | 'combined' | 'connection' | 'span' | 'early-age' | 'stability' | 'stable';
 export interface CheckResult {
   util: number;
   governing: Governing;

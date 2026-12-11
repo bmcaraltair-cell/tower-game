@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { ELEMENTS, type ElementDef } from '../build/catalog';
-import { slotsFor } from '../build/slots';
+import { parseNode, slotsFor } from '../build/slots';
 import type { Structure } from '../build/structure';
 import { createGestures } from '../input/gestures';
 import { OrbitCam } from '../render/camera';
@@ -12,6 +12,10 @@ import { qYawTilt, type Quat } from '../sim/quat';
 import { Sync } from '../sim/sync';
 import type { Slot, Vec3 } from '../types';
 import { Hud } from '../ui/hud';
+import { MemberCard } from '../ui/member-card';
+import { applyStress } from '../render/stress';
+import type { FLoad } from '../eng/frame';
+import { evaluate as evalStructure, memberLabel, settle, type EngState, type Failure } from './engineering';
 import { Clock } from './clock';
 import { clashes, hangOffset, landCheck, nearestSlot, payloadCentre, type Body, type LandCheck, type Orient } from './rigging';
 import type { Site } from './site';
@@ -39,6 +43,7 @@ export interface DebugApi {
   runTest(): Promise<{ passed: boolean }>;
   fps(): number;
   speed(n: number): void;
+  eng(): EngState;
 }
 
 declare global {
@@ -61,8 +66,19 @@ export class Game {
   craneView?: CraneView;
   hud?: Hud;
   carry: Carry | null = null;
+  card?: MemberCard;
+  eng: EngState = { util: new Map(), results: new Map(), mechanism: [] };
+  stressOn = false;
+  /** while a commissioning test runs, mechanisms are no longer excused and loads come from the test */
+  testing = false;
+  testLoads: FLoad[] = [];
+  extraUdl = new Map<number, number>();
+  readonly failures: Failure[] = [];
   incidents = 0;
   dropped = 0;
+  private engDirty = true;
+  private engClock = 0;
+  private cardId: number | null = null;
   readonly fixed: ((dt: number) => void)[] = [];
   readonly perFrame: ((dt: number) => void)[] = [];
   fps = 60;
@@ -88,6 +104,7 @@ export class Game {
     g.onDrive((x, z) => this.crane?.target(x, z));
     g.onOrbit((dx, dy) => this.cam.orbit(dx, dy));
     g.onPinch((f) => this.cam.zoom(f));
+    g.onTap((sx, sy) => this.tapAt(sx, sy));
   }
 
   async init(): Promise<void> {
@@ -107,7 +124,12 @@ export class Game {
       land: () => this.land(),
       release: () => this.release(),
       hoist: (d) => this.crane?.hoist(d),
+      stress: (on) => {
+        this.stressOn = on;
+        applyStress(this.view, this.eng.util, on);
+      },
     });
+    this.card = new MemberCard(ui, () => this.closeCard());
     s.onChange(() => this.refresh());
     this.refresh();
     const g = site.grid;
@@ -126,7 +148,61 @@ export class Game {
     this.crane!.climbTo(s.height());
     if (this.carry) this.carry.slots = slotsFor(this.carry.kind, s.grid, s);
     this.craneView!.setGhosts(this.carry?.slots ?? [], this.carry?.def ?? null);
+    this.engDirty = true;
     for (const k of this.site!.allowed) this.hud!.palette.setAvailable(k, slotsFor(k, s.grid, s).length > 0 || this.carry?.kind === k);
+  }
+
+  // ---- engineering ------------------------------------------------------
+
+  /** Re-checks the structure; anything over-utilised fails, explains itself and comes down. */
+  evaluate(loads: FLoad[] = this.testLoads): EngState {
+    const s = this.structure;
+    if (!s || !this.sync) return this.eng;
+    const out = settle(s, this.sync, loads, { day: this.clock.day(), extraUdl: this.extraUdl, failMechanisms: this.testing });
+    this.eng = out.state;
+    if (out.failures.length) {
+      this.failures.push(...out.failures);
+      const more = out.failures.length > 1 ? ` (and ${out.failures.length - 1} more)` : '';
+      this.hud?.toast(out.failures[0].text + more, 5000);
+    }
+    applyStress(this.view, this.eng.util, this.stressOn);
+    if (this.cardId !== null) this.showCard(this.cardId);
+    return this.eng;
+  }
+
+  /** Read-only check of the current structure (no failures applied). */
+  check(loads: FLoad[] = this.testLoads): EngState {
+    return this.structure ? evalStructure(this.structure, loads, { day: this.clock.day(), extraUdl: this.extraUdl }) : this.eng;
+  }
+
+  private youngConcrete(): boolean {
+    const day = this.clock.day();
+    return !!this.structure?.intact().some((p) => p.kind === 'rc-slab' && day - (p.pouredDay ?? p.placedAt) < 28);
+  }
+
+  private tapAt(sx: number, sy: number): void {
+    const s = this.structure;
+    if (!s) return;
+    const w = this.canvas.clientWidth || 1;
+    const h = this.canvas.clientHeight || 1;
+    const id = this.view.pick((sx / w) * 2 - 1, -(sy / h) * 2 + 1, (i) => {
+      const p = s.byId(i);
+      return !!p && p.state === 'intact' && p.kind !== 'foundation';
+    });
+    if (id === null) this.closeCard();
+    else this.showCard(id);
+  }
+
+  showCard(id: number): void {
+    const p = this.structure?.byId(id);
+    if (!p || p.state !== 'intact') return this.closeCard();
+    this.cardId = id;
+    this.card?.show({ label: memberLabel(this.structure!, p), kind: p.kind, length: p.slot.length, check: this.eng.util.get(id), result: this.eng.results.get(id) });
+  }
+
+  closeCard(): void {
+    this.cardId = null;
+    this.card?.hide();
   }
 
   // ---- crane work -------------------------------------------------------
@@ -221,13 +297,23 @@ export class Game {
     await this.until(() => !!this.carry?.ok, 40);
   }
 
-  /** Builds floor by floor: always the lowest open slot of any allowed kind (palette order breaks ties). */
+  /** Builds storey by storey in erection order (columns, beams, braces, floors), lowest storey first. */
   async autobuild(steps = 1): Promise<void> {
+    const order: Record<string, number> = { column: 0, beam: 1, brace: 2, slab: 3 };
+    const rank = (kind: string, slot: Slot) => {
+      const role = ELEMENTS[kind].role;
+      const [, k] = parseNode(slot.a);
+      const storey = role === 'column' || role === 'brace' || role === 'block' ? k + 1 : k;
+      return storey * 10 + (order[role] ?? 4);
+    };
     for (let n = 0; n < steps; n++) {
       const s = this.structure!;
-      let best: { kind: string; slot: Slot } | null = null;
+      let best: { kind: string; slot: Slot; r: number } | null = null;
       for (const kind of this.site!.allowed)
-        for (const slot of slotsFor(kind, s.grid, s)) if (!best || slot.pos[1] < best.slot.pos[1] - 0.5) best = { kind, slot };
+        for (const slot of slotsFor(kind, s.grid, s)) {
+          const r = rank(kind, slot);
+          if (!best || r < best.r) best = { kind, slot, r };
+        }
       if (!best) return;
       this.pick(best.kind);
       await this.driveTo(best.slot.key);
@@ -303,6 +389,13 @@ export class Game {
       n++;
     }
     if (n === max) this.acc = 0;
+    this.engClock += dt;
+    const period = this.testing ? 0.1 : this.youngConcrete() ? 0.5 : Infinity;
+    if (this.engDirty || this.engClock >= period) {
+      this.engDirty = false;
+      this.engClock = 0;
+      this.evaluate();
+    }
     this.updateCarry();
     for (const f of this.perFrame) f(dt);
     this.syncPoses(dt);
@@ -381,6 +474,7 @@ export function installDebug(game: Game): void {
     release: () => game.release(),
     autobuild: (n) => game.autobuild(n),
     runTest: async () => ({ passed: game.state().failed === 0 }),
+    eng: () => game.check(),
     fps: () => game.fps,
     speed: (n) => game.setSpeed(n),
   };

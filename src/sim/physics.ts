@@ -95,10 +95,22 @@ export class Physics {
     e.body.setNextKinematicRotation({ x: q[0], y: q[1], z: q[2], w: q[3] });
   }
 
-  /** A failed or ungrounded element joins the debris: it now falls under gravity. */
-  makeDynamic(id: number, impulse?: Vec3, at?: Vec3): void {
+  /**
+   * A failed or ungrounded element joins the debris: it now falls under gravity. `shorten` trims its collider
+   * (a failed beam no longer bears on the column heads it framed into, so it drops instead of wedging).
+   */
+  makeDynamic(id: number, impulse?: Vec3, at?: Vec3, shorten = 0): void {
     const e = this.bodies.get(id);
     if (!e) return;
+    if (shorten > 0 && e.body.numColliders() > 0) {
+      const c = e.body.collider(0);
+      const he = c.halfExtents?.();
+      if (he && he.x > shorten) {
+        const desc = RAPIER.ColliderDesc.cuboid(he.x - shorten / 2, he.y, he.z).setDensity(c.density()).setFriction(c.friction()).setRestitution(0.05);
+        this.world.removeCollider(c, false);
+        this.world.createCollider(desc, e.body);
+      }
+    }
     if (!e.body.isDynamic()) {
       e.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
       e.debris = true;

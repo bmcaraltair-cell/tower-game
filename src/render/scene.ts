@@ -145,6 +145,19 @@ export class View {
   }
 
   mesh(id: number): THREE.Mesh | undefined { return this.meshes.get(id); }
+  defOf(id: number): ElementDef | undefined { return this.defs.get(id); }
+
+  private readonly ray = new THREE.Raycaster();
+  /** Element id under a screen point (normalised device coordinates), or null. */
+  pick(ndcX: number, ndcY: number, filter: (id: number) => boolean = () => true): number | null {
+    this.ray.setFromCamera(new THREE.Vector2(ndcX, ndcY), this.camera);
+    const hits = this.ray.intersectObjects([...this.meshes.values()], false);
+    for (const h of hits) {
+      const id = h.object.userData.id as number;
+      if (filter(id)) return id;
+    }
+    return null;
+  }
   ids(): number[] { return [...this.meshes.keys()]; }
 
   resize(): void {

@@ -6,6 +6,7 @@ export interface HudHandlers {
   land(): void;
   release(): void;
   hoist(dir: -1 | 0 | 1): void;
+  stress(on: boolean): void;
 }
 
 export interface BoardState { title: string; height: number; day: number; placed: number; incidents: number }
@@ -68,11 +69,24 @@ export class Hud {
     this.landBtn.addEventListener('click', () => h.land());
     this.landing.querySelector('[data-action="release"]')!.addEventListener('click', () => h.release());
 
+    const toggles = document.createElement('div');
+    toggles.className = 'toggles';
+    toggles.innerHTML = `<button data-action="stress" aria-pressed="false">Stress</button>
+      <div class="legend" hidden><i style="background:#3d7bd9"></i>&lt; 50%<i style="background:#f0a020"></i>80%<i style="background:#e03c31"></i>100%<i style="background:#8e5bd0"></i>Braced</div>`;
+    const stressBtn = toggles.querySelector<HTMLButtonElement>('[data-action="stress"]')!;
+    const legend = toggles.querySelector<HTMLElement>('.legend')!;
+    stressBtn.addEventListener('click', () => {
+      const on = stressBtn.getAttribute('aria-pressed') !== 'true';
+      stressBtn.setAttribute('aria-pressed', String(on));
+      legend.hidden = !on;
+      h.stress(on);
+    });
+
     this.palette = createPalette(kinds, (k) => h.pick(k));
     this.toastEl = document.createElement('div');
     this.toastEl.className = 'toast';
     this.toastEl.setAttribute('role', 'status');
-    root.append(this.board, rocker, this.landing, this.palette.el, this.toastEl);
+    root.append(this.board, toggles, rocker, this.landing, this.palette.el, this.toastEl);
   }
 
   setBoard(s: BoardState): void {

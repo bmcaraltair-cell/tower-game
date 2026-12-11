@@ -86,6 +86,12 @@ export class Sync {
     }
   }
 
+  /** Beams and braces lose their end bearing when they go: trim them by a column width so they drop clear. */
+  private shortenFor(p: Placed): number {
+    const role = ELEMENTS[p.kind].role;
+    return role === 'beam' || role === 'brace' ? 0.45 : 0;
+  }
+
   /** Failed elements, and everything that loses its path to the ground with them, become debris. Returns all ids that went. */
   fail(ids: number[]): number[] {
     const before = new Set(this.s.intact().map((p) => p.id));
@@ -104,8 +110,8 @@ export class Sync {
         const ang = (id * 2.399963) % (2 * Math.PI); // golden angle
         const dir = slotDir(p.slot);
         const end: Vec3 = [p.slot.pos[0] + (dir[0] * p.slot.length) / 2, p.slot.pos[1] + (dir[1] * p.slot.length) / 2, p.slot.pos[2] + (dir[2] * p.slot.length) / 2];
-        this.ph.makeDynamic(id, [Math.cos(ang) * m * FAIL_KICK, 0, Math.sin(ang) * m * FAIL_KICK], end);
-      } else this.ph.makeDynamic(id);
+        this.ph.makeDynamic(id, [Math.cos(ang) * m * FAIL_KICK, 0, Math.sin(ang) * m * FAIL_KICK], end, this.shortenFor(p));
+      } else this.ph.makeDynamic(id, undefined, undefined, this.shortenFor(p));
     }
     return went;
   }
