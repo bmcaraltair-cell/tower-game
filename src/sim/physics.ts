@@ -23,6 +23,10 @@ export class Physics {
   readonly world: RAPIER.World;
   readonly R = RAPIER;
   private bodies = new Map<number, Entry>();
+  private byHandle = new Map<number, number>();
+  private events = new RAPIER.EventQueue(true);
+  /** contact forces above a collider's threshold during the last step (N) */
+  contactForces: { c1: number; c2: number; f: number }[] = [];
   private steps = 0;
 
   private constructor() {
@@ -40,7 +44,9 @@ export class Physics {
   }
 
   step(): void {
-    this.world.step();
+    this.world.step(this.events);
+    this.contactForces = [];
+    this.events.drainContactForceEvents((e) => this.contactForces.push({ c1: e.collider1(), c2: e.collider2(), f: e.totalForceMagnitude() }));
     this.steps++;
     if (this.steps % SETTLE_CHECK === 0) this.tidy();
   }
@@ -85,6 +91,7 @@ export class Physics {
     this.world.createCollider(col, body);
     const debris = type === 'dynamic' && !isMasonry(def);
     this.bodies.set(id, { body, debris, settled: false, since: this.steps });
+    this.byHandle.set(body.handle, id);
     if (debris) this.enforceCap(id);
   }
 
@@ -142,11 +149,26 @@ export class Physics {
   remove(id: number): void {
     const e = this.bodies.get(id);
     if (!e) return;
+    this.byHandle.delete(e.body.handle);
     this.world.removeRigidBody(e.body);
     this.bodies.delete(id);
   }
 
   has(id: number): boolean { return this.bodies.has(id); }
+
+  /** Element id owning a collider (null for the ground, crew and anything else). */
+  elementOfCollider(handle: number): number | null {
+    const parent = this.world.getCollider(handle)?.parent();
+    return parent ? (this.byHandle.get(parent.handle) ?? null) : null;
+  }
+
+  /** First thing straight below a point: its distance and owning element (null = ground or not an element). */
+  castDown(p: Vec3, maxDist: number, groups = 0xffffffff, exclude?: RAPIER.RigidBody): { dist: number; element: number | null } | null {
+    const hit = this.world.castRay(new RAPIER.Ray({ x: p[0], y: p[1], z: p[2] }, { x: 0, y: -1, z: 0 }), maxDist, true, undefined, groups, undefined, exclude);
+    if (!hit) return null;
+    const parent = hit.collider.parent();
+    return { dist: hit.timeOfImpact, element: parent ? (this.byHandle.get(parent.handle) ?? null) : null };
+  }
   body(id: number): RAPIER.RigidBody | undefined { return this.bodies.get(id)?.body; }
   ids(): number[] { return [...this.bodies.keys()]; }
   isDynamic(id: number): boolean { return this.bodies.get(id)?.body.isDynamic() ?? false; }

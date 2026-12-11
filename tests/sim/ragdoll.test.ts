@@ -1,0 +1,158 @@
+import { beforeAll, describe, expect, it } from 'vitest';
+import { Physics } from '../../src/sim/physics';
+import { Ragdoll } from '../../src/sim/ragdoll';
+import { Crew } from '../../src/sim/crew';
+import { Structure } from '../../src/build/structure';
+import { foundationSlot, slotsFor, type Grid } from '../../src/build/slots';
+import { Sync } from '../../src/sim/sync';
+
+const dt = 1 / 60;
+beforeAll(async () => {
+  await Physics.create();
+});
+
+function run(ph: Physics, r: Ragdoll, seconds: number) {
+  for (let i = 0; i < seconds * 60; i++) {
+    ph.step();
+    r.tick(dt);
+  }
+}
+
+describe('ragdoll', () => {
+  it('has 11 bodies weighing 80 kg', async () => {
+    const ph = await Physics.create();
+    const r = new Ragdoll(ph, [0, 0, 0], [0, 0, 0]);
+    expect(r.bodies).toBe(11);
+    expect(r.mass()).toBeCloseTo(80, 1);
+  });
+
+  it('dropped from 5 m it comes to rest on the ground within 6 s', async () => {
+    const ph = await Physics.create();
+    const r = new Ragdoll(ph, [0, 5, 0], [0.5, 0, 0]);
+    let restedAt = -1;
+    for (let i = 0; i < 6 * 60 && restedAt < 0; i++) {
+      ph.step();
+      r.tick(dt);
+      if (r.atRest()) restedAt = i * dt;
+    }
+    expect(restedAt).toBeGreaterThan(0);
+    expect(r.pelvis()[1]).toBeLessThan(0.5);
+  });
+
+  it('on a 1.8 m lanyard anchored at (0, 5, 0) it dangles instead of hitting the ground', async () => {
+    const ph = await Physics.create();
+    const r = new Ragdoll(ph, [0.4, 5, 0], [0.8, 0, 0]);
+    r.attachLanyard([0, 5, 0], 1.8);
+    run(ph, r, 6);
+    const y = r.pelvis()[1];
+    expect(y).toBeGreaterThanOrEqual(2.5);
+    expect(y).toBeLessThanOrEqual(3.6);
+  });
+
+  it('is deterministic: the same drop twice ends in the same place', async () => {
+    const drop = async () => {
+      const ph = await Physics.create();
+      const r = new Ragdoll(ph, [0, 4, 0], [1, 0, 0.3]);
+      run(ph, r, 3);
+      return r.pelvis();
+    };
+    expect(await drop()).toEqual(await drop());
+  });
+
+  it('dispose removes every body it made', async () => {
+    const ph = await Physics.create();
+    const before = ph.world.bodies.len();
+    const r = new Ragdoll(ph, [0, 1, 0], [0, 0, 0]);
+    r.attachLanyard([0, 3, 0], 1.8);
+    r.dispose();
+    expect(ph.world.bodies.len()).toBe(before);
+  });
+});
+
+describe('crew', () => {
+  it('a worker whose floor fails goes ragdoll, rests, gets up and logs an incident', async () => {
+    const ph = await Physics.create();
+    const grid: Grid = { nx: 1, nz: 1, bay: 3, storey: 3, levels: 3, origin: [0, 0, 0], mode: 'frame' };
+    const s = new Structure(grid);
+    for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) s.place('foundation', foundationSlot(grid, i, j), -1);
+    const put = (kind: string) => slotsFor(kind, grid, s).forEach((sl) => s.place(kind, sl, 0));
+    put('timber-post');
+    put('timber-beam');
+    put('timber-deck');
+    const sync = new Sync(s, ph);
+    sync.rebuild();
+    const crew = new Crew(ph, s, 1, 7);
+    const w = crew.workers[0];
+    crew.placeOn(0, [1.5, 3, 1.5]);
+    for (let i = 0; i < 60; i++) {
+      ph.step();
+      crew.update(dt);
+    }
+    expect(w.state).not.toBe('ragdoll');
+    expect(w.pos[1]).toBeGreaterThan(2.9);
+    const deck = s.intact().find((p) => p.kind === 'timber-deck')!;
+    sync.fail([deck.id]);
+    const seen = new Set<string>();
+    for (let i = 0; i < 12 * 60; i++) {
+      ph.step();
+      crew.update(dt);
+      seen.add(w.state);
+    }
+    expect(seen.has('ragdoll')).toBe(true);
+    expect(seen.has('getup')).toBe(true);
+    expect(crew.incidents).toBe(1);
+    expect(['idle', 'walk']).toContain(w.state);
+  });
+
+  it('a worker clips on to an empty hook lowered beside them and steps off onto the floor above', async () => {
+    const ph = await Physics.create();
+    const grid: Grid = { nx: 1, nz: 1, bay: 3, storey: 3, levels: 3, origin: [0, 0, 0], mode: 'frame' };
+    const s = new Structure(grid);
+    for (const [i, j] of [[0, 0], [1, 0], [0, 1], [1, 1]]) s.place('foundation', foundationSlot(grid, i, j), -1);
+    const put = (kind: string) => slotsFor(kind, grid, s).forEach((sl) => s.place(kind, sl, 0));
+    put('timber-post');
+    put('timber-beam');
+    put('timber-deck');
+    new Sync(s, ph).rebuild();
+    const crew = new Crew(ph, s, 1, 3);
+    const w = crew.workers[0];
+    crew.placeOn(0, [-2, 0, 1.5]);
+    const hook = { bob: [-1.7, 1.6, 1.5] as [number, number, number], loaded: false, speed: 0 };
+    crew.hook = () => hook;
+    const tick = (n: number) => {
+      for (let i = 0; i < n; i++) {
+        ph.step();
+        crew.update(dt);
+      }
+    };
+    tick(30);
+    expect(w.state).toBe('ride');
+    // hoist and travel over the deck, then lower until the rider's feet are just above it
+    hook.bob = [1.5, 8, 1.5];
+    tick(60);
+    expect(w.state).toBe('ride');
+    expect(w.pos[1]).toBeGreaterThan(5);
+    hook.bob = [1.5, 3 + 0.1 + 0.3 + 1.2, 1.5];
+    tick(150);
+    expect(w.state).not.toBe('ride');
+    expect(w.state).not.toBe('ragdoll');
+    tick(60);
+    expect(w.pos[1]).toBeGreaterThan(2.9);
+    expect(w.pos[1]).toBeLessThan(3.5);
+    expect(crew.incidents).toBe(0);
+  });
+
+  it('strong ground shaking knocks standing workers down', async () => {
+    const ph = await Physics.create();
+    const s = new Structure({ nx: 1, nz: 1, bay: 3, storey: 3, levels: 3, origin: [0, 0, 0], mode: 'frame' });
+    const crew = new Crew(ph, s, 3, 11);
+    for (let i = 0; i < 30; i++) {
+      ph.step();
+      crew.update(dt);
+    }
+    crew.groundAccel = 3.5;
+    ph.step();
+    crew.update(dt);
+    expect(crew.workers.every((w) => w.state === 'ragdoll')).toBe(true);
+  });
+});

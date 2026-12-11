@@ -5,8 +5,10 @@ import type { Structure } from '../build/structure';
 import { createGestures } from '../input/gestures';
 import { OrbitCam } from '../render/camera';
 import { CraneView } from '../render/crane-view';
+import { CrewView } from '../render/crew-view';
 import { View } from '../render/scene';
 import { Crane } from '../sim/crane';
+import { Crew } from '../sim/crew';
 import { DT, Physics } from '../sim/physics';
 import { qYawTilt, type Quat } from '../sim/quat';
 import { Sync } from '../sim/sync';
@@ -17,12 +19,14 @@ import { applyStress } from '../render/stress';
 import type { FLoad } from '../eng/frame';
 import { evaluate as evalStructure, memberLabel, settle, type EngState, type Failure } from './engineering';
 import { Clock } from './clock';
-import { clashes, hangOffset, landCheck, nearestSlot, payloadCentre, type Body, type LandCheck, type Orient } from './rigging';
+import { SLING, clashes, hangOffset, landCheck, nearestSlot, payloadCentre, type Body, type LandCheck, type Orient } from './rigging';
 import type { Site } from './site';
 
 /** Most fixed steps run in one frame before the loop drops time (a slow device stays responsive instead of spiralling). */
 const STEPS_PER_FRAME = 6;
 const SNAP_TIME = 0.2;
+/** how many workers are on site */
+const CREW_SIZE = 6;
 /** physics ids for loose debris (released loads) start here, clear of structure element ids */
 const DEBRIS_ID0 = 100000;
 
@@ -44,6 +48,8 @@ export interface DebugApi {
   fps(): number;
   speed(n: number): void;
   eng(): EngState;
+  crew(): { name: string; state: string; pos: Vec3 }[];
+  knock(): void;
 }
 
 declare global {
@@ -64,6 +70,8 @@ export class Game {
   sync?: Sync;
   crane?: Crane;
   craneView?: CraneView;
+  crew?: Crew;
+  crewView?: CrewView;
   hud?: Hud;
   carry: Carry | null = null;
   card?: MemberCard;
@@ -132,6 +140,19 @@ export class Game {
     this.card = new MemberCard(ui, () => this.closeCard());
     s.onChange(() => this.refresh());
     this.refresh();
+    this.crewView?.dispose();
+    this.crew?.dispose();
+    const crew = new Crew(this.physics, s, CREW_SIZE, 1);
+    this.crew = crew;
+    this.crewView = new CrewView(this.view.scene, crew);
+    crew.hook = () => {
+      const c = this.crane!;
+      const bob = c.bobPos();
+      return { bob, loaded: !!this.carry, speed: c.bobSpeed(), top: this.carry ? bob[1] - SLING : undefined };
+    };
+    crew.onEvent = (w, text, incident) => {
+      if (incident || text.includes('lanyard')) this.hud?.toast(`${w.name} ${text}.`, 3500);
+    };
     const g = site.grid;
     this.cam.focus([(g.nx * g.bay) / 2 - 2, 7, (g.nz * g.bay) / 2]);
     this.cam.zoom(1.7);
@@ -335,7 +356,7 @@ export class Game {
       placed: els.filter((p) => p.state !== 'removed' && p.kind !== 'foundation').length,
       failed: els.filter((p) => p.state === 'dynamic').length,
       day: this.clock.day(),
-      incidents: this.incidents,
+      incidents: this.incidents + (this.crew?.incidents ?? 0),
     };
   }
 
@@ -385,6 +406,7 @@ export class Game {
       this.crane?.update(DT, [0, 0]);
       for (const f of this.fixed) f(DT);
       this.physics.step();
+      this.crew?.update(DT);
       this.acc -= DT;
       n++;
     }
@@ -399,6 +421,7 @@ export class Game {
     this.updateCarry();
     for (const f of this.perFrame) f(dt);
     this.syncPoses(dt);
+    this.crewView?.update();
     this.drawHud();
     this.resolveWaiters();
     this.cam.update(Math.min(real, 0.1));
@@ -477,6 +500,8 @@ export function installDebug(game: Game): void {
     eng: () => game.check(),
     fps: () => game.fps,
     speed: (n) => game.setSpeed(n),
+    crew: () => game.crew?.workers.map((w) => ({ name: w.name, state: w.state, pos: w.pos })) ?? [],
+    knock: () => game.crew?.knock(),
   };
   window.__tg = api;
 }
