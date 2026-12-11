@@ -108,3 +108,26 @@ describe('crane', () => {
     expect(c.hookPos()[1]).toBeGreaterThanOrEqual(38); // never lowers
   });
 });
+
+describe('crane hook height control', () => {
+  it('ropeTo pays rope out or in at hoist speed and holds there', () => {
+    const c = new Crane({ base: [0, 0, 0], jib: 30, minRadius: 3, mastHeight: 20 });
+    c.ropeTo(8);
+    for (let i = 0; i < 30; i++) c.update(dt, [0, 0]);
+    expect(c.state.hook).toBeCloseTo(6.5, 1); // 5 m + 3 m/s × 0.5 s
+    for (let i = 0; i < 60; i++) c.update(dt, [0, 0]);
+    expect(c.state.hook).toBeCloseTo(8, 6);
+    c.ropeTo(null);
+    c.hoist(1);
+    for (let i = 0; i < 60; i++) c.update(dt, [0, 0]);
+    expect(c.state.hook).toBeCloseTo(5, 1);
+  });
+
+  it('manual hoisting cancels an automatic rope target', () => {
+    const c = new Crane({ base: [0, 0, 0], jib: 30, minRadius: 3, mastHeight: 20 });
+    c.ropeTo(15);
+    c.hoist(1);
+    for (let i = 0; i < 30; i++) c.update(dt, [0, 0]);
+    expect(c.state.hook).toBeLessThan(5);
+  });
+});

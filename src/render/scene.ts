@@ -89,6 +89,7 @@ export class View {
     const ground = new THREE.Mesh(groundGeo, new THREE.MeshStandardMaterial({ color: 0xe8e2d6, map: texture('ground'), roughness: 1 }));
     ground.receiveShadow = true;
     ground.name = 'ground';
+    ground.position.y = -0.04; // pads and slabs on grade sit just proud of the site surface
     this.scene.add(ground);
 
     this.quality = 2;

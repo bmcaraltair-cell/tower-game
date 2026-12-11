@@ -1,25 +1,69 @@
-import { ELEMENTS } from '../build/catalog';
-import { Structure } from '../build/structure';
-import { bindOrbitGestures, OrbitCam } from '../render/camera';
+import * as THREE from 'three';
+import { ELEMENTS, type ElementDef } from '../build/catalog';
+import { slotsFor } from '../build/slots';
+import type { Structure } from '../build/structure';
+import { createGestures } from '../input/gestures';
+import { OrbitCam } from '../render/camera';
+import { CraneView } from '../render/crane-view';
 import { View } from '../render/scene';
+import { Crane } from '../sim/crane';
 import { DT, Physics } from '../sim/physics';
+import { qYawTilt, type Quat } from '../sim/quat';
 import { Sync } from '../sim/sync';
+import type { Slot, Vec3 } from '../types';
+import { Hud } from '../ui/hud';
 import { Clock } from './clock';
+import { clashes, hangOffset, landCheck, nearestSlot, payloadCentre, type Body, type LandCheck, type Orient } from './rigging';
+import type { Site } from './site';
 
 /** Most fixed steps run in one frame before the loop drops time (a slow device stays responsive instead of spiralling). */
-const MAX_STEPS = 6;
+const STEPS_PER_FRAME = 6;
+const SNAP_TIME = 0.2;
+/** physics ids for loose debris (released loads) start here, clear of structure element ids */
+const DEBRIS_ID0 = 100000;
 
-/** The game loop: fixed 60 Hz simulation steps, one render per display frame, paused while the page is hidden. */
+export interface Carry { kind: string; def: ElementDef; slots: Slot[]; slot: Slot | null; o: Orient; centre: Vec3; check: LandCheck | null; clash: boolean; ok: boolean }
+interface Snap { from: { p: Vec3; q: Quat }; t: number }
+
+export interface DebugApi {
+  ready: boolean;
+  error?: string;
+  game?: Game;
+  state(): { chapter: string; height: number; placed: number; failed: number; day: number; incidents: number };
+  pick(kind: string): void;
+  nearestSlot(): Slot | null;
+  driveTo(slotKey: string): Promise<void>;
+  land(): boolean;
+  release(): void;
+  autobuild(steps?: number): Promise<void>;
+  runTest(): Promise<{ passed: boolean }>;
+  fps(): number;
+  speed(n: number): void;
+}
+
+declare global {
+  interface Window { __tg?: Partial<DebugApi> & { ready: boolean } }
+}
+
+const defaultOrient = (def: ElementDef): Orient =>
+  def.role === 'column' || def.kind === 'prop' ? { yaw: 0, tilt: Math.PI / 2, length: def.size[0] } : { yaw: 0, tilt: 0, length: def.size[0] };
+
+/** The game: fixed 60 Hz simulation, one render per display frame, crane and HUD, paused while the page is hidden. */
 export class Game {
   readonly clock = new Clock(6);
   readonly view: View;
   readonly cam: OrbitCam;
   physics!: Physics;
+  site?: Site;
   structure?: Structure;
   sync?: Sync;
-  /** called once per fixed step (dt = 1/60 s of simulation time) */
+  crane?: Crane;
+  craneView?: CraneView;
+  hud?: Hud;
+  carry: Carry | null = null;
+  incidents = 0;
+  dropped = 0;
   readonly fixed: ((dt: number) => void)[] = [];
-  /** called once per rendered frame with the clamped frame time */
   readonly perFrame: ((dt: number) => void)[] = [];
   fps = 60;
   private acc = 0;
@@ -27,35 +71,189 @@ export class Game {
   private raf = 0;
   private running = false;
   private userPaused = false;
+  private timeScale = 1;
+  private snaps = new Map<number, Snap>();
+  private nextDebris = DEBRIS_ID0;
+  private waiters: { pred: () => boolean; resolve: () => void; reject: (e: Error) => void; until: number }[] = [];
   private readonly canvas: HTMLCanvasElement;
+  private readonly ray = new THREE.Raycaster();
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
     this.view = new View(canvas);
     this.cam = new OrbitCam(this.view.camera);
-    bindOrbitGestures(canvas, this.cam);
     new ResizeObserver(() => this.view.resize()).observe(canvas);
     document.addEventListener('visibilitychange', this.onVisibility);
+    const g = createGestures(canvas, (sx, sy) => this.pickPlan(sx, sy));
+    g.onDrive((x, z) => this.crane?.target(x, z));
+    g.onOrbit((dx, dy) => this.cam.orbit(dx, dy));
+    g.onPinch((f) => this.cam.zoom(f));
   }
 
   async init(): Promise<void> {
     this.physics = await Physics.create();
   }
 
-  /** Puts a structure on site: one mesh and one body per element, kept in step as it changes. */
-  attach(s: Structure): void {
+  /** Opens a site: structure, crane, HUD. */
+  loadSite(site: Site, ui: HTMLElement): void {
+    this.site = site;
+    const s = site.structure;
     this.structure = s;
     this.sync = new Sync(s, this.physics);
-    const refresh = () => {
-      this.sync!.rebuild();
-      for (const p of s.elements) {
-        if (p.state === 'removed') this.view.remove(p.id);
-        else if (!this.view.mesh(p.id)) this.view.addElement(p.id, ELEMENTS[p.kind], p.slot.length, p.slot.arc);
-      }
-    };
-    s.onChange(refresh);
-    refresh();
+    this.crane = new Crane(site.crane);
+    this.craneView = new CraneView(this.view.scene, this.crane);
+    this.hud = new Hud(ui, site.allowed, {
+      pick: (k) => this.pick(k),
+      land: () => this.land(),
+      release: () => this.release(),
+      hoist: (d) => this.crane?.hoist(d),
+    });
+    s.onChange(() => this.refresh());
+    this.refresh();
+    const g = site.grid;
+    this.cam.focus([(g.nx * g.bay) / 2 - 2, 7, (g.nz * g.bay) / 2]);
+    this.cam.zoom(1.7);
   }
+
+  /** Brings bodies, meshes, crane height and the open slots in line with the structure. */
+  private refresh(): void {
+    const s = this.structure!;
+    this.sync!.rebuild();
+    for (const p of s.elements) {
+      if (p.state === 'removed') this.view.remove(p.id);
+      else if (!this.view.mesh(p.id)) this.view.addElement(p.id, ELEMENTS[p.kind], p.slot.length, p.slot.arc);
+    }
+    this.crane!.climbTo(s.height());
+    if (this.carry) this.carry.slots = slotsFor(this.carry.kind, s.grid, s);
+    this.craneView!.setGhosts(this.carry?.slots ?? [], this.carry?.def ?? null);
+    for (const k of this.site!.allowed) this.hud!.palette.setAvailable(k, slotsFor(k, s.grid, s).length > 0 || this.carry?.kind === k);
+  }
+
+  // ---- crane work -------------------------------------------------------
+
+  pick(kind: string): void {
+    const s = this.structure;
+    if (!s || !this.site?.allowed.includes(kind)) return;
+    const def = ELEMENTS[kind];
+    const o = defaultOrient(def);
+    this.carry = { kind, def, slots: slotsFor(kind, s.grid, s), slot: null, o, centre: payloadCentre(this.crane!.bobPos(), def, o), check: null, clash: false, ok: false };
+    this.crane!.state.payload = { kind };
+    this.craneView!.setGhosts(this.carry.slots, def);
+    this.hud!.palette.setActive(kind);
+    this.updateCarry();
+    if (this.carry.slots.length === 0) this.hud!.toast('Nothing can take this piece yet: it needs something to bear on.');
+  }
+
+  private standing(): Body[] {
+    return this.structure!.intact().map((p) => ({ def: ELEMENTS[p.kind], pos: p.slot.pos, o: { yaw: p.slot.yaw, tilt: p.slot.tilt ?? 0, length: p.slot.length } }));
+  }
+
+  /** Recomputes where the slung piece hangs, the slot it is nearest, and whether it can land. */
+  private updateCarry(): void {
+    const c = this.carry;
+    if (!c || !this.crane) return;
+    const bob = this.crane.bobPos();
+    const first = payloadCentre(bob, c.def, defaultOrient(c.def));
+    c.slot = nearestSlot(c.slots, first);
+    c.o = c.slot ? { yaw: c.slot.yaw, tilt: c.slot.tilt ?? 0, length: c.slot.length } : defaultOrient(c.def);
+    c.centre = payloadCentre(bob, c.def, c.o);
+    c.check = c.slot ? landCheck(c.centre, c.slot, this.crane.bobSpeed()) : null;
+    c.clash = clashes(c.def, c.centre, c.o, this.standing());
+    c.ok = !!c.check?.ok && !c.clash;
+  }
+
+  land(): boolean {
+    const c = this.carry;
+    if (!c || !c.ok || !c.slot || !this.structure) return false;
+    const q = qYawTilt(c.o.yaw, c.o.tilt);
+    const placed = this.structure.place(c.kind, c.slot, this.clock.day());
+    this.snaps.set(placed.id, { from: { p: [...c.centre] as Vec3, q }, t: 0 });
+    this.drop();
+    this.crane!.ropeTo(this.crane!.state.hook - 2);
+    return true;
+  }
+
+  /** Lets go of the load: it falls as loose debris. */
+  release(): void {
+    const c = this.carry;
+    if (!c) return;
+    const id = this.nextDebris++;
+    this.physics.addElement(id, c.def, { p: c.centre, yaw: c.o.yaw, tilt: c.o.tilt, length: c.o.length }, 'dynamic');
+    this.view.addElement(id, c.def, c.o.length);
+    this.dropped++;
+    this.drop();
+    this.hud!.toast('Load released.');
+  }
+
+  private drop(): void {
+    this.carry = null;
+    if (this.crane) this.crane.state.payload = undefined;
+    this.craneView?.setGhosts([], null);
+    this.hud?.palette.setActive(null);
+  }
+
+  // ---- automation for tests and demos -----------------------------------
+
+  /** Resolves once `pred` holds, checked every frame; rejects after `seconds` of simulated time. */
+  until(pred: () => boolean, seconds = 30): Promise<void> {
+    if (pred()) return Promise.resolve();
+    return new Promise((resolve, reject) => this.waiters.push({ pred, resolve, reject, until: this.clock.elapsed + seconds }));
+  }
+
+  /** Flies the slung piece to a slot: hoist clear, travel, then lower onto it. */
+  async driveTo(slotKey: string): Promise<void> {
+    const c = this.carry;
+    const crane = this.crane!;
+    const slot = c?.slots.find((x) => x.key === slotKey);
+    if (!c || !slot) throw new Error(`no open slot ${slotKey} for the load on the hook`);
+    const top = crane.hookPos()[1];
+    const o = { yaw: slot.yaw, tilt: slot.tilt ?? 0, length: slot.length };
+    const hang = hangOffset(c.def, o);
+    const clear = Math.max(this.structure!.height(), slot.pos[1]) + 1.5 + 2 * hang;
+    crane.ropeTo(top - clear);
+    await this.until(() => crane.ropeTarget === null || Math.abs(crane.state.hook - crane.ropeTarget) < 1e-6);
+    crane.target(slot.pos[0], slot.pos[2]);
+    await this.until(() => {
+      const h = crane.hookPos();
+      return Math.hypot(h[0] - slot.pos[0], h[2] - slot.pos[2]) < 0.05 && crane.steady;
+    }, 60);
+    crane.ropeTo(top - (slot.pos[1] + hang));
+    await this.until(() => !!this.carry?.ok, 40);
+  }
+
+  /** Builds floor by floor: always the lowest open slot of any allowed kind (palette order breaks ties). */
+  async autobuild(steps = 1): Promise<void> {
+    for (let n = 0; n < steps; n++) {
+      const s = this.structure!;
+      let best: { kind: string; slot: Slot } | null = null;
+      for (const kind of this.site!.allowed)
+        for (const slot of slotsFor(kind, s.grid, s)) if (!best || slot.pos[1] < best.slot.pos[1] - 0.5) best = { kind, slot };
+      if (!best) return;
+      this.pick(best.kind);
+      await this.driveTo(best.slot.key);
+      if (!this.land()) this.release();
+    }
+  }
+
+  setSpeed(n: number): void {
+    this.timeScale = Math.max(1, Math.min(20, n));
+    this.clock.scale = this.timeScale;
+  }
+
+  state() {
+    const s = this.structure;
+    const els = s?.elements ?? [];
+    return {
+      chapter: this.site?.chapter ?? '',
+      height: s?.height() ?? 0,
+      placed: els.filter((p) => p.state !== 'removed' && p.kind !== 'foundation').length,
+      failed: els.filter((p) => p.state === 'dynamic').length,
+      day: this.clock.day(),
+      incidents: this.incidents,
+    };
+  }
+
+  // ---- loop -------------------------------------------------------------
 
   setPaused(p: boolean): void {
     this.userPaused = p;
@@ -96,27 +294,95 @@ export class Game {
     const dt = this.clock.tick(real);
     this.acc += dt;
     let n = 0;
-    while (this.acc >= DT && n < MAX_STEPS) {
+    const max = STEPS_PER_FRAME * this.timeScale;
+    while (this.acc >= DT && n < max) {
+      this.crane?.update(DT, [0, 0]);
       for (const f of this.fixed) f(DT);
       this.physics.step();
       this.acc -= DT;
       n++;
     }
-    if (n === MAX_STEPS) this.acc = 0;
+    if (n === max) this.acc = 0;
+    this.updateCarry();
     for (const f of this.perFrame) f(dt);
-    this.syncPoses();
+    this.syncPoses(dt);
+    this.drawHud();
+    this.resolveWaiters();
     this.cam.update(Math.min(real, 0.1));
     this.view.follow(this.cam.target);
     this.view.render();
   };
 
-  /** Copies body poses into the meshes. */
-  syncPoses(): void {
+  private resolveWaiters(): void {
+    if (!this.waiters.length) return;
+    const t = this.clock.elapsed;
+    this.waiters = this.waiters.filter((w) => {
+      if (w.pred()) {
+        w.resolve();
+        return false;
+      }
+      if (t > w.until) {
+        w.reject(new Error('timed out waiting on the crane'));
+        return false;
+      }
+      return true;
+    });
+  }
+
+  private drawHud(): void {
+    if (!this.hud || !this.crane) return;
+    const c = this.carry;
+    this.craneView!.update(this.crane, c ? { def: c.def, centre: c.centre, o: c.o, clash: c.clash } : undefined);
+    this.craneView!.highlight(c?.slot?.key ?? null);
+    this.hud.setLanding({ carrying: !!c, hasSlot: !!c?.slot, ok: !!c?.ok, dh: c?.check?.dh ?? 0, dv: c?.check?.dv ?? 0, speed: c?.check?.speed ?? 0, clash: !!c?.clash });
+    const st = this.state();
+    this.hud.setBoard({ title: this.site!.title, height: st.height, day: st.day, placed: st.placed, incidents: st.incidents });
+  }
+
+  /** Copies body poses into the meshes; freshly landed pieces ease from the hook into their slot. */
+  syncPoses(dt = 0): void {
     for (const id of this.physics.ids()) {
       const pose = this.physics.pose(id);
-      if (pose) this.view.setPose(id, pose.p, pose.q);
+      if (!pose) continue;
+      const snap = this.snaps.get(id);
+      if (snap) {
+        snap.t += dt;
+        const k = Math.min(1, snap.t / SNAP_TIME);
+        const e = k * k * (3 - 2 * k);
+        const p: Vec3 = [0, 1, 2].map((i) => snap.from.p[i] + (pose.p[i] - snap.from.p[i]) * e) as Vec3;
+        const q = new THREE.Quaternion(...snap.from.q).slerp(new THREE.Quaternion(...pose.q), e);
+        this.view.setPose(id, p, [q.x, q.y, q.z, q.w]);
+        if (k >= 1) this.snaps.delete(id);
+      } else this.view.setPose(id, pose.p, pose.q);
     }
   }
 
-  get element(): HTMLCanvasElement { return this.canvas; }
+  /** Screen point → plan point on the horizontal plane through the load (or the hook). */
+  private pickPlan(sx: number, sy: number): [number, number] | null {
+    const w = this.canvas.clientWidth || 1;
+    const h = this.canvas.clientHeight || 1;
+    this.ray.setFromCamera(new THREE.Vector2((sx / w) * 2 - 1, -(sy / h) * 2 + 1), this.view.camera);
+    const y = this.carry ? this.carry.centre[1] : (this.crane?.bobPos()[1] ?? 0);
+    const hit = this.ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -Math.max(0, y)), new THREE.Vector3());
+    return hit ? [hit.x, hit.z] : null;
+  }
+}
+
+/** Exposes the debug and test API on window.__tg. */
+export function installDebug(game: Game): void {
+  const api: DebugApi = {
+    ready: true,
+    game,
+    state: () => game.state(),
+    pick: (k) => game.pick(k),
+    nearestSlot: () => game.carry?.slot ?? (game.carry ? nearestSlot(game.carry.slots, game.crane!.bobPos()) : null),
+    driveTo: (k) => game.driveTo(k),
+    land: () => game.land(),
+    release: () => game.release(),
+    autobuild: (n) => game.autobuild(n),
+    runTest: async () => ({ passed: game.state().failed === 0 }),
+    fps: () => game.fps,
+    speed: (n) => game.setSpeed(n),
+  };
+  window.__tg = api;
 }
