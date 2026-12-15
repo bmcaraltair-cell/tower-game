@@ -116,4 +116,21 @@ describe('frame solver', () => {
     const expected = (10 * 27) / (3 * E * I);
     expect(Math.abs(Math.abs(r.u[6 + 1]) - expected) / expected).toBeLessThan(0.005);
   });
+  it('reports support reactions that balance the loads (cantilever: R = P, M = PL)', () => {
+    const nodes: FNode[] = [
+      { id: 0, p: [0, 0, 0], support: FIXED },
+      { id: 1, p: [3, 0, 0], support: PLANAR },
+    ];
+    const m = new FrameModel(nodes, [mem(0, 0, 1, { udl: [0, -2, 0] })]);
+    const r = m.solve([{ node: 1, F: [4, -10, 0] }]);
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    // base node: horizontal −4, vertical 10 + 2·3 = 16, moment about z = 10·3 + 2·3·1.5 = 39
+    expect(r.reactions[0]).toBeCloseTo(-4, 6);
+    expect(r.reactions[1]).toBeCloseTo(16, 6);
+    expect(r.reactions[5]).toBeCloseTo(39, 6);
+    // a free dof carries no reaction
+    expect(r.reactions[6]).toBe(0);
+    expect(r.reactions[7]).toBe(0);
+  });
 });

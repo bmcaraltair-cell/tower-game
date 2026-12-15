@@ -1,11 +1,11 @@
 import { ELEMENTS, MATERIALS } from '../build/catalog';
 import { nodeKey, nodePos, parseNode } from '../build/slots';
-import type { Structure } from '../build/structure';
+import type { FrameExport, Structure } from '../build/structure';
 import { checkMember, type CheckResult, type Governing } from '../eng/checks';
 import { checkLintel } from '../eng/masonry';
 import { slabLoads, type SlabState } from '../eng/concrete';
 import { FrameModel, type FLoad, type FNode, type MemberResult } from '../eng/frame';
-import type { Placed } from '../types';
+import type { NodeKey, Placed } from '../types';
 import type { Sync } from '../sim/sync';
 
 export interface EngState {
@@ -14,6 +14,11 @@ export interface EngState {
   /** members only standing because erection bracing holds a node (the frame is a mechanism without it) */
   mechanism: number[];
   lastFailure?: { id: number; check: CheckResult };
+  /** nodal displacements of the last solve (6 per frame node) and the frame node of each grid node, for drawing sway */
+  u?: Float64Array;
+  nodeOf?: Map<NodeKey, number>;
+  /** total horizontal force (kN) the notional erection guys carry at the nodes they hold */
+  guyLoad: number;
 }
 
 export interface EvalOptions {
@@ -21,18 +26,29 @@ export interface EvalOptions {
   extraUdl?: Map<number, number>;
   /** site day, for the age of cast-in-place concrete */
   day?: number;
+  /** lateral actions (wind, earthquake) built for the frame as it stands: node ids change whenever the structure does */
+  lateral?: (fx: FrameExport) => FLoad[];
+  /**
+   * What the notional erection guys can hold, kN of horizontal reaction in all. Without it they hold a mechanism
+   * whatever it catches; with it a frame left unbraced comes down once construction wind on it exceeds their capacity.
+   */
+  guyCapacity?: number;
 }
 
 export interface Failure { id: number; check: CheckResult; text: string }
 
 const FIXED: boolean[] = [true, true, true, true, true, true];
 const BRACED_TEXT = 'Unstable on its own: erection bracing holds it until the frame is braced';
+/** why a member with nothing holding it laterally failed */
+export const UNHELD_TEXT = 'nothing held it laterally';
 
 /** Solves the grounded frame and checks every member and cast slab. Mechanisms are held by notional bracing. */
 export function evaluate(s: Structure, loads: FLoad[], opts: EvalOptions = {}): EngState {
   const util = new Map<number, CheckResult>();
   const results = new Map<number, MemberResult>();
   const mechanism: number[] = [];
+  let u: Float64Array | undefined;
+  let guyLoad = 0;
   const fx = s.toFrame();
   if (fx.model.members.length > 0) {
     if (opts.extraUdl)
@@ -50,21 +66,33 @@ export function evaluate(s: Structure, loads: FLoad[], opts: EvalOptions = {}): 
       model = new FrameModel(nodes, model.members);
     }
     for (const m of model.members) if (braced.has(m.n1) || braced.has(m.n2)) mechanism.push(fx.memberOf.get(m.id)!);
-    const res = model.solve([...fx.loads, ...loads]);
-    if (res.ok)
+    const res = model.solve([...fx.loads, ...loads, ...(opts.lateral?.(fx) ?? [])]);
+    if (res.ok) {
+      u = res.u;
+      // frame node ids are their indices: the guys' share is the horizontal reaction at each node they hold
+      for (const n of braced) guyLoad += Math.hypot(res.reactions[n * 6], res.reactions[n * 6 + 2]);
+      const cap = opts.guyCapacity;
+      const guys: CheckResult | null =
+        cap !== undefined && guyLoad > cap
+          ? { util: guyLoad / cap, governing: 'stability', text: `the erection guys gave way under construction wind: H_Ed ${guyLoad.toFixed(2)} kN > ${cap.toFixed(2)} kN` }
+          : null;
       for (const r of res.members) {
         const id = fx.memberOf.get(r.id)!;
         const p = s.byId(id)!;
         let check = checkMember(ELEMENTS[p.kind], r);
         if (!Number.isFinite(check.util)) check = { util: 0, governing: 'stable', text: 'No result' };
-        if (mechanism.includes(id) && check.util < 1) check = { util: check.util, governing: 'stability', text: BRACED_TEXT };
+        if (mechanism.includes(id)) {
+          if (guys && guys.util > check.util) check = guys;
+          else if (check.util < 1) check = { util: check.util, governing: 'stability', text: BRACED_TEXT };
+        }
         util.set(id, check);
         results.set(id, r);
       }
+    }
   }
   for (const [id, r] of slabChecks(s, opts.day ?? 0)) util.set(id, r);
   for (const [id, r] of lintelChecks(s)) util.set(id, r);
-  return { util, results, mechanism };
+  return { util, results, mechanism, u, nodeOf: fx.nodeOf, guyLoad };
 }
 
 /**
@@ -196,7 +224,7 @@ const PHRASE: Record<Governing, string> = {
   connection: 'at its connection',
   span: 'over its span',
   'early-age': 'early, before the concrete had gained its strength',
-  stability: 'as a mechanism: nothing held it laterally',
+  stability: 'as a mechanism',
   stable: '',
 };
 
@@ -220,7 +248,7 @@ export function memberLabel(s: Structure, p: Placed): string {
 
 export function failureText(s: Structure, p: Placed, check: CheckResult): string {
   const [word] = roleOf(p);
-  if (check.governing === 'stability') return `${word} ${memberLabel(s, p)} failed ${PHRASE.stability}`;
+  if (check.governing === 'stability') return `${word} ${memberLabel(s, p)} failed ${PHRASE.stability}: ${check.text}`;
   if (ELEMENTS[p.kind].role === 'lintel') return `${word} ${memberLabel(s, p)} cracked at the soffit: ${check.text}`;
   return `${word} ${memberLabel(s, p)} failed ${PHRASE[check.governing]}: ${check.text}`;
 }
@@ -250,7 +278,7 @@ export function settle(s: Structure, sync: Sync, loads: FLoad[], opts: EvalOptio
       fail = st.mechanism
         .map((id) => s.byId(id)!)
         .filter((p) => p.state === 'intact' && permanent(p))
-        .map((p) => ({ p, check: { util: 1, governing: 'stability' as const, text: 'Mechanism' } }));
+        .map((p) => ({ p, check: { util: 1, governing: 'stability' as const, text: UNHELD_TEXT } }));
     }
     if (!fail.length) return { failures, state: st };
     for (const f of fail) failures.push({ id: f.p.id, check: f.check, text: failureText(s, f.p, f.check) });

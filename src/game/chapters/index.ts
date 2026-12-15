@@ -5,6 +5,8 @@ import type { Mode, Placed, Slot } from '../../types';
 import { castFoundations, type Site } from '../site';
 import { trabeated } from './c1-trabeated';
 import { arch } from './c2-arch';
+import { timber } from './c3-timber';
+import { steel } from './c4-steel';
 
 /** One chapter: a construction method, its site and brief, what may be built, and the commissioning test. */
 export interface ChapterDef {
@@ -23,11 +25,14 @@ export interface ChapterDef {
   prebuilt: { kind: string; slot: Slot }[];
   extraSlots?: Slot[];
   test: 'wind' | 'seismic' | 'strike-centering' | 'strike-props';
-  /** slot keys, in erection order: a known-good build used by autobuild and the tests */
+  /**
+   * Slot keys in erection order: a known-good build used by autobuild and the tests. `kind@key` names the piece where
+   * several palette kinds share a slot (a moment beam rather than a shear beam).
+   */
   solution: string[];
 }
 
-export const CHAPTERS: ChapterDef[] = [trabeated, arch];
+export const CHAPTERS: ChapterDef[] = [trabeated, arch, timber, steel];
 
 export function chapter(id: string): ChapterDef {
   const c = CHAPTERS.find((x) => x.id === id);
@@ -43,9 +48,17 @@ export function siteFor(ch: ChapterDef): Site {
   return { chapter: ch.id, title: ch.title, grid: ch.grid, structure, allowed: ch.palette, crane: ch.crane, extraSlots: [...(ch.extraSlots ?? [])], chapterDef: ch };
 }
 
-/** The palette kind and open slot for a slot key, if one can take it now. */
-export function openSlot(site: Site, key: string): { kind: string; slot: Slot } | null {
+/** A solution entry split into its slot key and, if it names one, the piece (`kind@key`). */
+export function solutionKey(entry: string): { kind?: string; key: string } {
+  const at = entry.indexOf('@');
+  return at < 0 ? { key: entry } : { kind: entry.slice(0, at), key: entry.slice(at + 1) };
+}
+
+/** The palette kind and open slot for a slot key (or `kind@key`), if one can take it now. */
+export function openSlot(site: Site, entry: string): { kind: string; slot: Slot } | null {
+  const { kind: only, key } = solutionKey(entry);
   for (const kind of site.allowed) {
+    if (only && kind !== only) continue;
     const slot = slotsFor(kind, site.grid, site.structure, site.extraSlots).find((x) => x.key === key);
     if (slot) return { kind, slot };
   }
@@ -53,8 +66,8 @@ export function openSlot(site: Site, key: string): { kind: string; slot: Slot } 
 }
 
 /** Places a slot key directly (no crane), through the same validity rules the player meets. */
-export function placeKey(site: Site, key: string, t: number): Placed {
-  const o = openSlot(site, key);
-  if (!o) throw new Error(`${site.chapter}: ${key} is not a valid slot now`);
+export function placeKey(site: Site, entry: string, t: number): Placed {
+  const o = openSlot(site, entry);
+  if (!o) throw new Error(`${site.chapter}: ${entry} is not a valid slot now`);
   return site.structure.place(o.kind, o.slot, t);
 }

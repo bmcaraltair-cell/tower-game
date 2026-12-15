@@ -26,7 +26,13 @@ export interface MemberResult {
   length: number;
 }
 export type FrameResult =
-  | { ok: true; u: Float64Array /* 6 per node, in the order of the nodes passed in */; members: MemberResult[] }
+  | {
+      ok: true;
+      u: Float64Array /* 6 per node, in the order of the nodes passed in */;
+      members: MemberResult[];
+      /** support reactions, 6 per node like `u` (forces then moments, global); zero at free dofs */
+      reactions: Float64Array;
+    }
   | { ok: false; reason: 'mechanism'; nodeId: number };
 
 type Mat = Float64Array; // row-major square
@@ -285,10 +291,13 @@ export class FrameModel {
     const fac = this.factor();
     if (!fac.ok) return fac;
     const F = new Float64Array(this.nEq);
+    const applied = new Float64Array(this.nodes.length * 6);
     for (const l of loads) {
       const i = this.indexOf.get(l.node);
       if (i === undefined) continue;
       for (let d = 0; d < 3; d++) {
+        applied[i * 6 + d] += l.F[d];
+        if (l.M) applied[i * 6 + 3 + d] += l.M[d];
         const q = this.dofOf[i * 6 + d];
         if (q >= 0) F[q] += l.F[d];
         const qm = this.dofOf[i * 6 + 3 + d];
@@ -318,6 +327,8 @@ export class FrameModel {
       const q = this.dofOf[k];
       if (q >= 0) u[k] = x[q];
     }
+    // end forces each member exerts on its nodes, summed in global axes: R = Σ f_end − P at restrained dofs
+    const ends = new Float64Array(this.nodes.length * 6);
     const members: MemberResult[] = this.elems.map((e, idx) => {
       const dl = new Float64Array(12);
       for (let J = 0; J < 4; J++) {
@@ -331,6 +342,11 @@ export class FrameModel {
         for (let c = 0; c < 12; c++) s += e.kLocal[r * 12 + c] * dl[c];
         fe[r] = s - (eqLoads[idx]?.fl[r] ?? 0);
       }
+      for (let J = 0; J < 4; J++) {
+        const g = rotVecT(e.R, fe, J * 3);
+        const base = (J < 2 ? e.i1 : e.i2) * 6 + (J % 2) * 3;
+        for (let c = 0; c < 3; c++) ends[base + c] += g[c];
+      }
       const q = eqLoads[idx]?.ql ?? [0, 0, 0];
       // Internal moments from the left segment's equilibrium (see design notes in the plan).
       const Mz = maxAbsQuadratic(q[1] / 2, fe[1], -fe[5], e.L);
@@ -339,6 +355,8 @@ export class FrameModel {
       const Vz = Math.max(Math.abs(fe[2]), Math.abs(fe[2] + q[2] * e.L));
       return { id: e.m.id, N: -fe[0], Vy, Vz, T: Math.abs(fe[3]), My, Mz, length: e.L };
     });
-    return { ok: true, u, members };
+    const reactions = new Float64Array(this.nodes.length * 6);
+    for (let k = 0; k < reactions.length; k++) if (this.dofOf[k] < 0) reactions[k] = ends[k] - applied[k];
+    return { ok: true, u, members, reactions };
   }
 }

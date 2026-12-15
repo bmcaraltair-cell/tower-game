@@ -11,7 +11,8 @@ import { Crane } from '../sim/crane';
 import { Crew } from '../sim/crew';
 import { DT, Physics } from '../sim/physics';
 import { qYawTilt, type Quat } from '../sim/quat';
-import { openSlot } from './chapters';
+import { openSlot, solutionKey } from './chapters';
+import { Commissioning, SOLVE_DT, SWAY_SCALE, TEST_TIME, constructionLoads, specFor, type TestSpec } from './commission';
 import { Sync } from '../sim/sync';
 import type { Slot, Vec3 } from '../types';
 import { Hud } from '../ui/hud';
@@ -38,6 +39,8 @@ const STRIKE_WATCH = 5;
 export const STRIKE_LIMIT = 0.1;
 /** how many workers are on site */
 const CREW_SIZE = 6;
+/** basic wind speed (m/s) for construction-stage checks on a site with no brief (the sandbox) */
+const SANDBOX_WIND = 26;
 /** physics ids for loose debris (released loads) start here, clear of structure element ids */
 const DEBRIS_ID0 = 100000;
 
@@ -47,6 +50,9 @@ export interface Carry {
   aim?: string;
 }
 interface Snap { from: { p: Vec3; q: Quat }; t: number }
+export interface TestOutcome { passed: boolean; moved?: number; maxUtil?: number; failures?: string[]; kind?: string }
+/** the sway being drawn: the last two solves, eased between over one solver interval */
+interface Sway { from: Float64Array | null; to: Float64Array; nodeOf: Map<string, number> }
 
 export interface DebugApi {
   ready: boolean;
@@ -59,7 +65,9 @@ export interface DebugApi {
   land(): boolean;
   release(): void;
   autobuild(steps?: number): Promise<void>;
-  runTest(): Promise<{ passed: boolean; moved?: number }>;
+  runTest(): Promise<TestOutcome>;
+  /** places the chapter's known-good solution at once (no crane), for tests of what comes after the build */
+  buildSolution(): number;
   fps(): number;
   speed(n: number): void;
   eng(): EngState;
@@ -90,10 +98,13 @@ export class Game {
   hud?: Hud;
   carry: Carry | null = null;
   card?: MemberCard;
-  eng: EngState = { util: new Map(), results: new Map(), mechanism: [] };
+  eng: EngState = { util: new Map(), results: new Map(), mechanism: [], guyLoad: 0 };
   stressOn = false;
   /** while a commissioning test runs, mechanisms are no longer excused and loads come from the test */
   testing = false;
+  commissioning: Commissioning | null = null;
+  private sway: Sway | null = null;
+  private testClock = 0;
   testLoads: FLoad[] = [];
   extraUdl = new Map<number, number>();
   readonly failures: Failure[] = [];
@@ -204,21 +215,30 @@ export class Game {
   evaluate(loads: FLoad[] = this.testLoads): EngState {
     const s = this.structure;
     if (!s || !this.sync) return this.eng;
-    const out = settle(s, this.sync, loads, { day: this.clock.day(), extraUdl: this.extraUdl, failMechanisms: this.testing });
-    this.eng = out.state;
-    if (out.failures.length) {
-      this.failures.push(...out.failures);
-      const more = out.failures.length > 1 ? ` (and ${out.failures.length - 1} more)` : '';
-      this.hud?.toast(out.failures[0].text + more, 5000);
+    const out = settle(s, this.sync, loads, { ...this.evalOptions(), failMechanisms: this.testing });
+    this.afterEvaluation(out.state, out.failures);
+    return this.eng;
+  }
+
+  /** Every check during construction: the site day, crew loads, and construction-stage wind with the guys holding what is unbraced. */
+  private evalOptions() {
+    return { day: this.clock.day(), extraUdl: this.extraUdl, ...constructionLoads(this.site?.chapterDef?.brief.windSpeed ?? SANDBOX_WIND) };
+  }
+
+  private afterEvaluation(state: EngState, failures: Failure[]): void {
+    this.eng = state;
+    if (failures.length) {
+      this.failures.push(...failures);
+      const more = failures.length > 1 ? ` (and ${failures.length - 1} more)` : '';
+      this.hud?.toast(failures[0].text + more, 5000);
     }
     applyStress(this.view, this.eng.util, this.stressOn);
     if (this.cardId !== null) this.showCard(this.cardId);
-    return this.eng;
   }
 
   /** Read-only check of the current structure (no failures applied). */
   check(loads: FLoad[] = this.testLoads): EngState {
-    return this.structure ? evalStructure(this.structure, loads, { day: this.clock.day(), extraUdl: this.extraUdl }) : this.eng;
+    return this.structure ? evalStructure(this.structure, loads, this.evalOptions()) : this.eng;
   }
 
   private youngConcrete(): boolean {
@@ -365,9 +385,9 @@ export class Game {
       const solution = this.site!.chapterDef?.solution;
       if (solution) {
         // a chapter has a known-good erection sequence: take its next piece that can go up now
-        for (const key of solution) {
-          if (s.has(key)) continue;
-          const o = openSlot(this.site!, key);
+        for (const entry of solution) {
+          if (s.has(solutionKey(entry).key)) continue;
+          const o = openSlot(this.site!, entry);
           if (o) best = { ...o, r: 0 };
           break;
         }
@@ -384,10 +404,78 @@ export class Game {
     }
   }
 
-  /** Runs the chapter's commissioning test (wind and seismic arrive with the frame chapters). */
-  async runTest(): Promise<{ passed: boolean; moved?: number }> {
-    if (this.site?.chapterDef?.test === 'strike-centering') return this.strikeCentering();
+  /** Places the chapter's known-good solution at once, skipping what already stands. Returns how many pieces went in. */
+  buildSolution(): number {
+    const s = this.structure!;
+    let n = 0;
+    for (const entry of this.site?.chapterDef?.solution ?? []) {
+      if (s.has(solutionKey(entry).key)) continue;
+      const o = openSlot(this.site!, entry);
+      if (!o) throw new Error(`${this.site!.chapter}: ${entry} cannot go in now`);
+      s.place(o.kind, o.slot, this.clock.day());
+      n++;
+    }
+    return n;
+  }
+
+  /** Runs the chapter's commissioning test: strike the centering, or the design storm or earthquake. */
+  async runTest(): Promise<TestOutcome> {
+    const ch = this.site?.chapterDef;
+    if (ch?.test === 'strike-centering') return this.strikeCentering();
+    if (ch?.test === 'wind' || ch?.test === 'seismic') return this.commission(specFor(ch));
     return { passed: this.state().failed === 0 };
+  }
+
+  /**
+   * The 12 s commissioning test in real (simulated) time: the frame is re-solved every 0.1 s under the storm or the
+   * earthquake, drawn on its deflected shape magnified 25 times and carried by the moving ground.
+   */
+  async commission(spec: TestSpec): Promise<TestOutcome> {
+    const s = this.structure!;
+    const c = new Commissioning(s, this.sync!, spec, { day: this.clock.day(), extraUdl: this.extraUdl });
+    this.commissioning = c;
+    this.testing = true;
+    this.testClock = 0;
+    this.sway = null;
+    this.hud?.toast(spec.kind === 'wind' ? `Commissioning: the design storm, gusting to ${spec.vb} m/s.` : `Commissioning: the design earthquake, ${spec.pga} g peak ground acceleration.`, 3000);
+    try {
+      await this.until(() => c.done, TEST_TIME + 10);
+    } finally {
+      this.commissioning = null;
+      this.testing = false;
+      this.sway = null;
+      if (this.crew) this.crew.groundAccel = 0;
+      this.restPoses();
+      this.engDirty = true;
+    }
+    const pct = Math.round(c.maxUtil * 100);
+    this.hud?.toast(c.passed ? `Commissioning passed: the worst member reached ${pct}% of its capacity.` : `Commissioning failed: ${c.failures[0]?.text ?? `a member reached ${pct}% of its capacity`}.`, 6000);
+    return { passed: c.passed, maxUtil: c.maxUtil, failures: c.failures.map((f) => f.text), kind: spec.kind };
+  }
+
+  /** Advances a running commissioning test by simulated time dt: solves at 10 Hz, draws the sway in between. */
+  private runCommissioning(c: Commissioning, dt: number): void {
+    this.testClock += dt;
+    while (this.testClock >= SOLVE_DT && !c.done) {
+      this.testClock -= SOLVE_DT;
+      const out = c.step();
+      this.afterEvaluation(out.state, out.failures);
+      const u = out.state.u;
+      // ease from the last solve unless a failure renumbered the frame's nodes
+      if (u && out.state.nodeOf) this.sway = { from: this.sway?.to.length === u.length ? this.sway.to : null, to: u, nodeOf: out.state.nodeOf };
+    }
+    if (this.crew) this.crew.groundAccel = Math.abs(c.accel);
+    const w = this.sway;
+    if (!w) return;
+    const k = Math.min(1, this.testClock / SOLVE_DT);
+    const from = w.from;
+    const u = from ? w.to.map((v, i) => from[i] + (v - from[i]) * k) : w.to;
+    this.sync!.applyDisplacements(u, w.nodeOf, SWAY_SCALE, c.ground);
+  }
+
+  /** Puts every kinematic member back on its undeflected slot pose. */
+  private restPoses(): void {
+    this.sync?.applyDisplacements(new Float64Array(0), new Map(), 0, [0, 0, 0]);
   }
 
   /** Strikes the centering: its folding wedges are eased in slow motion, the falsework drops away, and the ring must hold. */
@@ -496,8 +584,11 @@ export class Game {
     }
     if (n === max) this.acc = 0;
     this.engClock += dt;
-    const period = this.testing ? 0.1 : this.youngConcrete() ? 0.5 : Infinity;
-    if (this.engDirty || this.engClock >= period) {
+    const period = this.youngConcrete() ? 0.5 : Infinity;
+    if (this.commissioning) {
+      this.engDirty = false;
+      this.runCommissioning(this.commissioning, dt);
+    } else if (this.engDirty || this.engClock >= period) {
       this.engDirty = false;
       this.engClock = 0;
       this.evaluate();
@@ -581,6 +672,7 @@ export function installDebug(game: Game): void {
     release: () => game.release(),
     autobuild: (n) => game.autobuild(n),
     runTest: () => game.runTest(),
+    buildSolution: () => game.buildSolution(),
     eng: () => game.check(),
     fps: () => game.fps,
     speed: (n) => game.setSpeed(n),

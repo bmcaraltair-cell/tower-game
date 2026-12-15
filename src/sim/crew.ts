@@ -287,7 +287,12 @@ export class Crew {
     if (this.cc.computedGrounded()) {
       st.vy = 0;
       st.airborne = 0;
-    } else st.airborne += dt;
+    } else {
+      st.airborne += dt;
+      // fall speed is what they actually fell: wedged on something the controller will not call ground (the foot of a
+      // brace), they are held up, and gravity must not pile up into a "fall" that never happens
+      st.vy = Math.min(0, Math.max(st.vy, m.y / dt));
+    }
     w.vel = [m.x / dt, m.y / dt, m.z / dt];
     w.pos = [w.pos[0] + m.x, w.pos[1] + m.y, w.pos[2] + m.z];
     st.body.setNextKinematicTranslation({ x: w.pos[0], y: w.pos[1] + CENTRE, z: w.pos[2] });

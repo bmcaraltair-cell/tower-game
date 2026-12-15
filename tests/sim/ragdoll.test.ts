@@ -6,6 +6,7 @@ import { Structure } from '../../src/build/structure';
 import { foundationSlot, slotsFor, type Grid } from '../../src/build/slots';
 import { Sync } from '../../src/sim/sync';
 import { ELEMENTS } from '../../src/build/catalog';
+import { chapter, placeKey, siteFor } from '../../src/game/chapters';
 
 const dt = 1 / 60;
 beforeAll(async () => {
@@ -180,6 +181,29 @@ describe('crew', () => {
       down = w.state === 'ragdoll';
     }
     expect(down).toBe(true);
+  });
+
+  it('a worker who wedges on the foot of a wall brace is not taken for one falling off an edge', async () => {
+    const site = siteFor(chapter('c3'));
+    site.chapterDef!.solution.slice(0, 13).forEach((e) => placeKey(site, e, 0)); // storey 1: posts, plates, braces, floor
+    const ph = await Physics.create();
+    new Sync(site.structure, ph).rebuild();
+    const crew = new Crew(ph, site.structure, 1, 5);
+    const w = crew.workers[0];
+    // walking along the face of the j = 1 wall, past where its brace comes down to the ground
+    crew.placeOn(0, [2.3, 0, 2.68]);
+    for (let i = 0; i < 300; i++) {
+      ph.step();
+      if (w.state === 'idle' || w.state === 'walk') {
+        w.state = 'walk';
+        w.target = [3.16, 0, 4.79];
+        w.timer = 10;
+      }
+      crew.update(dt);
+    }
+    expect(crew.incidents).toBe(0);
+    expect(w.state).not.toBe('ragdoll');
+    expect(w.pos[1]).toBeLessThan(0.3);
   });
 
   it('strong ground shaking knocks standing workers down', async () => {
